@@ -76,7 +76,9 @@ commit.
 
 ## Talker settings
 
-- **Presentation offset (max transit time): 0.5 ms works** with AVB16 since
+- **Presentation offset (max transit time): 0.375 ms is clean with AVB16**
+  (62 s, 495 000 packets, 0 lost; 0.25 ms loses ~4 frames per 30 s, audible).
+  **0.5 ms works** with AVB16 since
   2026-12-04 (60 s, 494 000 packets, 0 lost; arrival 0.20-0.425 ms before
   presentation; the DAC8 needs ~31 us). Before that day it did not: AVB16
   sent on a 250 us tick (250 us of arrival spread), the RX interrupt was

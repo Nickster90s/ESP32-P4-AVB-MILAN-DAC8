@@ -90,6 +90,12 @@ Result, AVB16 at 0.5 ms (console `o 500`), 60 s, 494 000 packets: arrival
 0.20-0.425 ms before presentation, 0 late / part-late / seq errors / resyncs
 / DAC steps. ~170 us of margin left: 0.375 ms should be possible.
 
+Lower: at **0.25 ms** arrival 0-175 us, 16 of 248 000 packets inside the
+31 us -> 4 frames lost per 30 s, and the user could just hear it. At
+**0.375 ms** (AVB16 stored, console `o 375`): arrival 0.075-0.325 ms,
+495 000 packets in 62 s, 0 lost, tightest ~45 us above the requirement.
+0.375 ms is the setting with AVB16 today.
+
 ## Design notes (what differs from both parents)
 
 - No audio task. emac_rx (24, core 0, pinned) writes AAF straight into the
