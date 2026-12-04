@@ -76,13 +76,15 @@ commit.
 
 ## Talker settings
 
-- **Presentation offset (max transit time) at least ~1 ms; 2 ms (the Milan
-  class A default) is what was measured clean.** The DMA reads ~0.17 ms ahead
-  of the DAC (`AP_DMA_AHEAD_FRAMES`); a frame that arrives after that is
-  skipped (`part_late_frames`). At AVB16's stored 0.5 ms the packets arrived
-  0.23–0.36 ms before presentation, sometimes after it.
+- **Presentation offset (max transit time): 0.5 ms works** with AVB16 since
+  2026-12-04 (60 s, 494 000 packets, 0 lost; arrival 0.20-0.425 ms before
+  presentation; the DAC8 needs ~31 us). Before that day it did not: AVB16
+  sent on a 250 us tick (250 us of arrival spread), the RX interrupt was
+  coalesced for ~62 us, and the DAC8 assumed 24 frames (250 us) of DMA
+  read-ahead where 0-1 were measured. `/api/transit` (and
+  `tools/transit.py`) shows the arrival histogram.
 - **Clock source = the talker's media clock** when it is not gPTP-derived.
-  AVB16 following the Auvitran runs at −3.8 ppm; with our clock source on
+  AVB16 following the Auvitran runs at -3.8 ppm; with our clock source on
   Internal one frame slipped every ~4 s (`resyncs`).
 
 ## Web page
@@ -124,7 +126,5 @@ git) and optionally `.secrets/update-url`. Update-server products:
 - The PCM1690's own delay (~20 samples of digital filter) is not compensated
   (`AP_DAC_DELAY_FRAMES` = 0): the I2S pins, not the analog output, sit on the
   presentation time. Unmeasured against another Milan listener.
-- `AP_DMA_AHEAD_FRAMES` (16) is the DAC8's estimate, not measured; it sets
-  the smallest talker offset that works.
 - Not yet: soaks of hours, 48 kHz on AVB, other talkers (Auvitran, MOTU
   AM824), Hive's full Milan report for this entity.

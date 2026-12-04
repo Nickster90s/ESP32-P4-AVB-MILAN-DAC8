@@ -240,7 +240,13 @@ esp_err_t audio_out_start(void)
     // SCKI before BCK/LRCK: the PCM1690 wants a stable system clock before it
     // will accept a control write, and it re-synchronises on the SCKI/LRCK/BCK
     // relationship when the audio clocks appear.
+    // DMA DEPTH, MEASURED (jitterbuf.c jb_dma_depth_frames): the first
+    // descriptor's EOF comes once the DMA has pushed it all towards the pins,
+    // i.e. after (frames per descriptor - frames held between memory and the
+    // pins) have been played.
+    const int64_t t_en0 = esp_timer_get_time();
     ESP_ERROR_CHECK(i2s_channel_enable(s_tx));
+    jb_mark_enable(t_en0, esp_timer_get_time());
 
     pcm1690_start();
 

@@ -225,7 +225,10 @@ static void rx_hold_not_flush(void)
     // Units of 256 system-clock cycles; 88 is ~125 us if that clock is
     // 180 MHz. Hardware timestamps are taken in the descriptor, so PTP does
     // not see the delay; audio sees up to one period more latency.
-    EMAC_DMA.dmarintwdtimer.val = 44;    // ~62 us: 88 (~125 us) made a 0.5 ms receive latency too tight
+    // ~11 us here (AVB DAC8): one 8000 packets/s stream costs nothing per
+    // interrupt, and every microsecond of coalescing comes off the talker's
+    // presentation margin. (AVB16 at 24 000 frames/s: 44, ~62 us.)
+    EMAC_DMA.dmarintwdtimer.val = 8;
     s_riwt_readback = EMAC_DMA.dmarintwdtimer.val;
 }
 

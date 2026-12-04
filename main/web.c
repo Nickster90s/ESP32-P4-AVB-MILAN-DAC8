@@ -173,8 +173,10 @@ static esp_err_t transit_get(httpd_req_t *req)
     char *buf = malloc(4096);
     if (!buf) return httpd_resp_send_500(req);
     jb_stats_t jb; jb_get_stats(&jb);
-    int o = snprintf(buf, 4096, "{\"bin_us\":25,\"part_late_frames\":%u,\"late\":%u,\"dma_ahead_frames\":%u,\"fifo_frames\":%u,\"rate\":%u,\"hist\":[",
-                     (unsigned)jb.frames_part_late, (unsigned)jb.pkt_late, AP_DMA_AHEAD_FRAMES, AP_I2S_FIFO_FRAMES, (unsigned)rate_hz());
+    int o = snprintf(buf, 4096, "{\"bin_us\":25,\"part_late_frames\":%u,\"late\":%u,\"dma_ahead_frames\":%u,\"fifo_frames\":%u,\"rate\":%u,"
+                     "\"dma_depth_measured\":%d,\"first_eof_us\":%u,\"enable_us\":%u,\"dma_frames\":%u,\"hist\":[",
+                     (unsigned)jb.frames_part_late, (unsigned)jb.pkt_late, AP_DMA_AHEAD_FRAMES, AP_I2S_FIFO_FRAMES, (unsigned)rate_hz(),
+                     (int)jb_dma_depth_frames(), (unsigned)jb_first_eof_us(), (unsigned)jb_enable_us(), (unsigned)rate_get()->dma_frames);
     for (int h = 0; h < 2; h++) {
         o += snprintf(buf + o, 4096 - o, "%s[", h ? "," : "");
         for (int b = 0; b < AVTP_RX_HIST_BINS; b++)

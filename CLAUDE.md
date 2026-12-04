@@ -70,10 +70,25 @@ Where the 0.10-0.375 ms goes between AVB16's timestamp and our decode:
 - Not split by parity: the two packets of one wake are not 125 us apart on
   arrival because the second one queues behind the first round.
 
-Thresholds from the same data: 0.625 ms just works (margin 0), **0.75 ms
-leaves 125 us**, 1 ms 375 us. To make 0.5 ms work: AVB16 125 us tick (its
-open item 1; removes ~125 us of spread), a smaller `AP_DMA_AHEAD_FRAMES`
-here (estimate, never measured) and less RX coalescing (RIWT 44).
+Thresholds from that data: 0.625 ms just worked, 0.75 ms left 125 us.
+
+### Fixed the same day: 0.5 ms runs clean
+
+1. **AVB16 sends on a 125 us tick** (pump still every 250 us): a packet
+   leaves 0-125 us before T. Arrival spread 275 -> 125 us.
+2. **RX interrupt coalescing ~11 us** here (RIWT 8, was 44 = ~62 us).
+3. **The DMA depth was measured, not guessed** (`dma_depth_measured` in
+   `/api/transit`, every boot): the first descriptor EOF comes 326-348 us
+   after the start (enable takes 22 us), i.e. 31-33 of its 32 frames already
+   played -> 0-1 frames between DMA memory reads and the pins. The DAC8's
+   16 ahead + 8 FIFO were guesses: 23 frames too many. Now 3 + 0. The
+   requirement fell from 250 to 31 us, and the DAC no longer plays ~8 frames
+   (~80 us) ahead of the presentation time. (This applies to the AoIP DAC8
+   too -- same constants, same hardware -- not changed there yet.)
+
+Result, AVB16 at 0.5 ms (console `o 500`), 60 s, 494 000 packets: arrival
+0.20-0.425 ms before presentation, 0 late / part-late / seq errors / resyncs
+/ DAC steps. ~170 us of margin left: 0.375 ms should be possible.
 
 ## Design notes (what differs from both parents)
 
@@ -90,6 +105,8 @@ here (estimate, never measured) and less RX coalescing (RIWT 44).
   delay) − DMA position; step after 0.5 s beyond 32 frames, at once beyond
   480.
 - Extra latency default 0 (presentation time is the target); NVS `avb_lat`.
+- `AP_DMA_AHEAD_FRAMES` 3, `AP_I2S_FIFO_FRAMES` 0: measured (above). Check
+  `dma_depth_measured` (expected -1..+1) after any I2S / DMA change.
 - Entity model ID `...4E 53 41 56 02` (bump on any descriptor change); one
   AAF input "Input 1-8", CRF "Media Clock Input", clusters "DAC 1".."DAC 8",
   no outputs (`AVDECC_TALKER` 0 compiles AVB16's talker out; this leaves
@@ -101,9 +118,8 @@ here (estimate, never measured) and less RX coalescing (RIWT 44).
 ## Open work
 
 1. Hive's Milan report for this entity (never read yet).
-2. Measure `AP_DMA_AHEAD_FRAMES` (sets the smallest talker offset) and the
-   PCM1690 output delay (`AP_DAC_DELAY_FRAMES`) against another Milan
-   listener on a scope.
+2. The PCM1690 output delay (`AP_DAC_DELAY_FRAMES`) against another Milan
+   listener on a scope. Try talker offsets below 0.5 ms (0.375).
 3. Soaks of hours; 48 kHz; other talkers (Auvitran AAF, MOTU AM824); clock
    source Internal with a gPTP-derived talker; the v1 image on a v1 board.
 4. Update server: `dist/avbdac8*` not uploaded.
