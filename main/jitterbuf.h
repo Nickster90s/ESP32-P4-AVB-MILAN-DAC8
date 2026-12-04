@@ -82,6 +82,11 @@ int  jb_get_gain_db(void);
 void jb_set_mute(bool on);
 bool jb_get_mute(void);
 uint32_t jb_take_isr_max_us(void);
+// TX interrupt lateness against the filtered DMA time base (jitterbuf.c).
+#define JB_ISR_LATE_BINS 24
+extern uint32_t g_isr_late_hist[JB_ISR_LATE_BINS];
+extern uint32_t g_isr_late_max_us;
+extern volatile bool g_jb_filt;
 // Measured once at start (audio_out.c): frames the DMA holds ahead of the pins.
 void     jb_mark_enable(int64_t t0, int64_t t1);   // around i2s_channel_enable
 uint32_t jb_enable_us(void);

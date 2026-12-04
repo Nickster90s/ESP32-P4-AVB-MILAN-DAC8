@@ -96,6 +96,19 @@ Lower: at **0.25 ms** arrival 0-175 us, 16 of 248 000 packets inside the
 495 000 packets in 62 s, 0 lost, tightest ~45 us above the requirement.
 0.375 ms is the setting with AVB16 today.
 
+### Silent losses the counters cannot see (0.1.6)
+
+`part_late_frames` is computed from the MODEL of the DMA read head
+(`dma_pos_now`): last TX interrupt time + elapsed. A late interrupt made the
+model lag, and a packet written into that gap was lost uncounted. Measured
+(`/api/transit` `isr_late_hist_5us`, 2 min, ~360 000 interrupts): 99 % within
+5 us of the earliest, but ~1 600 between 10 and 35 us (max 32 us) -- as large
+as the whole 3-frame read-ahead margin. Since 0.1.6 the position runs on a
+filtered time base that follows the earliest interrupts (`s_t_ref_q8`);
+`/api/transit?filt=0` restores the old one for an A/B. The user heard
+something at 0.375 ms on 0.1.5 with all counters at 0 (AVB16 and PipeWire,
+ERR 0, clean too); not yet re-judged on 0.1.6.
+
 ## Design notes (what differs from both parents)
 
 - No audio task. emac_rx (24, core 0, pinned) writes AAF straight into the

@@ -27,6 +27,19 @@ static bool     s_ready;
 static uint32_t s_next_k;        // descriptor expected to finish next
 static uint64_t s_dma_end;       // unwrapped slot the DMA has read up to
 static int64_t  s_t_isr;         // esp_timer us of the last TX interrupt
+// THE DMA'S TIME BASE, FILTERED (2026-12-04). The interrupt's own timestamp
+// carries its latency: another interrupt, a critical section, the driver's
+// auto_clear before our callback. A late one made dma_pos_now() lag by that
+// much, the DMA's read head was taken to be earlier than it was, and a packet
+// landing in that gap was written where the DMA had already read: lost, and
+// no counter could see it. s_t_ref follows the EARLIEST interrupts (the least
+// latency): it drops to any earlier-than-predicted one at once and rises
+// towards later ones by 1/64 per interrupt (the APLL's few tens of ppm).
+static int64_t  s_t_ref_q8;      // us << 8
+static bool     s_ref_ok;
+volatile bool   g_jb_filt = true;        // /api/transit?filt=0|1 (A/B)
+uint32_t g_isr_late_hist[JB_ISR_LATE_BINS];   // 5 us bins of (interrupt - filtered base)
+uint32_t g_isr_late_max_us;
 static int64_t  s_off;           // slot = A + s_off
 static bool     s_anchored;
 static uint64_t s_rx_head;
@@ -142,6 +155,22 @@ void IRAM_ATTR jb_isr_sent(void *buf)
         }
         s_dma_end += (uint64_t)adv * s_F;
         s_next_k = (k + 1) % s_nbufs;
+
+        const int64_t tq = t << 8;
+        if (!s_ref_ok) {
+            s_t_ref_q8 = tq; s_ref_ok = true;
+        } else {
+            const int64_t period_q8 = (int64_t)s_F * 256000000LL / (int64_t)rate_hz();
+            const int64_t pred = s_t_ref_q8 + (int64_t)adv * period_q8;
+            const int64_t late = tq - pred;
+            if (late <= 0) s_t_ref_q8 = tq;
+            else {
+                s_t_ref_q8 = pred + late / 64;
+                const uint32_t us = (uint32_t)(late >> 8);
+                if (us > g_isr_late_max_us) g_isr_late_max_us = us;
+                g_isr_late_hist[us / 5 < JB_ISR_LATE_BINS ? us / 5 : JB_ISR_LATE_BINS - 1]++;
+            }
+        }
     }
     s_t_isr = t;
     if (!s_t_first && s_t_enable) s_t_first = t;
@@ -169,7 +198,7 @@ static int64_t dma_pos_now(int64_t *off_out)
 {
     portENTER_CRITICAL(&s_mux);
     uint64_t e = s_dma_end;
-    int64_t  ti = s_t_isr;
+    int64_t  ti = g_jb_filt && s_ref_ok ? (s_t_ref_q8 >> 8) : s_t_isr;
     int64_t  off = s_off;
     portEXIT_CRITICAL(&s_mux);
     int64_t el = (esp_timer_get_time() - ti) * (int64_t)rate_hz() / 1000000;

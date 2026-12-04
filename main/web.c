@@ -183,10 +183,21 @@ static esp_err_t transit_get(httpd_req_t *req)
             o += snprintf(buf + o, 4096 - o, "%s%u", b ? "," : "", (unsigned)g_avtp_rx_hist[h][b]);
         o += snprintf(buf + o, 4096 - o, "]");
     }
+    o += snprintf(buf + o, 4096 - o, "],\"isr_late_max_us\":%u,\"filt\":%d,\"isr_late_hist_5us\":[",
+                  (unsigned)g_isr_late_max_us, (int)g_jb_filt);
+    for (int b = 0; b < JB_ISR_LATE_BINS; b++)
+        o += snprintf(buf + o, 4096 - o, "%s%u", b ? "," : "", (unsigned)g_isr_late_hist[b]);
     o += snprintf(buf + o, 4096 - o, "]}");
     char q[32];
-    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "reset=1"))
-        memset(g_avtp_rx_hist, 0, sizeof(g_avtp_rx_hist));
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (strstr(q, "reset=1")) {
+            memset(g_avtp_rx_hist, 0, sizeof(g_avtp_rx_hist));
+            memset(g_isr_late_hist, 0, sizeof(g_isr_late_hist));
+            g_isr_late_max_us = 0;
+        }
+        if (strstr(q, "filt=0")) g_jb_filt = false;
+        if (strstr(q, "filt=1")) g_jb_filt = true;
+    }
     httpd_resp_set_type(req, "application/json");
     esp_err_t r = httpd_resp_send(req, buf, o);
     free(buf);
