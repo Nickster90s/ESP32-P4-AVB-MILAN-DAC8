@@ -23,6 +23,7 @@ Never commit `.secrets/` (DAC8 signing key, update URL) or `dist/`.
 - Update: `curl -X POST --data-binary @dist/avbdac8v3/N-Series-AVB-DAC8-<v>.fw http://169.254.127.2/api/update`.
   A new image confirms itself only after 60 s + one `/api/status` request:
   poll the status after uploading, or it rolls back at the next reset.
+- Arrival histogram: `/api/transit[?reset=1]` (25 us bins, input 0).
 - Read state: `/api/status` (JSON, `avb` object: packets, part_late_frames,
   resyncs, transit, talker_ppb, clock_source, timeline_ppb, dac_err_frames,
   dac_steps). A 2-s delta poller was a scratch script (`avbst.py`); write one
@@ -46,6 +47,33 @@ stored 0.5 ms offset → packets 0.23–0.36 ms before presentation, thousands
 of part-late frames per 2 s; clock source Internal against a −3.8 ppm talker
 → one resync every ~4 s. Both audible; the user could not tell which device
 was at fault until the counters were read.
+
+### Why 0.5 ms failed (measured 2026-12-04, `/api/transit`)
+
+Arrival histogram with AVB16 at 2 ms, 54 000 packets: every packet reached
+our decode **1.625-1.900 ms** before presentation (median 1.775). The offset
+only shifts this, so at 0.5 ms: **0.125-0.400 ms**. The DAC8 needs **0.25 ms**
+(DMA read-ahead 16 + I2S FIFO 8 frames, `jb_play_peek`): 36 % of packets
+short, ~18 000 frames lost per 2 s predicted (measured 0.5-33 k per 2 s,
+varying -- the send phase drifts, see below).
+
+Where the 0.10-0.375 ms goes between AVB16's timestamp and our decode:
+- AVB16 sends a packet stamped T when `now + lead >= T + fpp` (lead 0.25 ms,
+  fpp 0.125 ms), checked every 250 us: it leaves between 125 us BEFORE and
+  125 us after T. That alone is a 250 us spread (the histogram's width,
+  275 us). Its tick runs on the crystal, T on the talker's media clock, so
+  the phase of that window slides: the loss comes and goes.
+- The rest, ~225 us nearly constant: AVB16's pass (USB pump before the
+  sends), queueing behind its other frames of the same wake (2 x AAF + CRF,
+  ~35 us each at 100 Mbit), wire and the bridge (store and forward), our RX
+  interrupt coalescing (up to ~62 us).
+- Not split by parity: the two packets of one wake are not 125 us apart on
+  arrival because the second one queues behind the first round.
+
+Thresholds from the same data: 0.625 ms just works (margin 0), **0.75 ms
+leaves 125 us**, 1 ms 375 us. To make 0.5 ms work: AVB16 125 us tick (its
+open item 1; removes ~125 us of spread), a smaller `AP_DMA_AHEAD_FRAMES`
+here (estimate, never measured) and less RX coalescing (RIWT 44).
 
 ## Design notes (what differs from both parents)
 

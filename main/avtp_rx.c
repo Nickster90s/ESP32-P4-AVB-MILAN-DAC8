@@ -50,6 +50,7 @@ static avtp_rx_stats_t s_st;
 static volatile uint32_t s_rx_ms[AVTP_RX_N];
 static uint32_t s_peak[AP_NCH];
 uint32_t g_rx_raw[8];
+uint32_t g_avtp_rx_hist[2][AVTP_RX_HIST_BINS];
 
 // CRF
 static uint32_t s_crf_gen_seen;
@@ -250,6 +251,16 @@ void IRAM_ATTR avtp_rx_aaf_peek(const volatile uint32_t *w, uint32_t len, uint32
         const int32_t transit = (int32_t)((pt - ref) / 1000);
         st->transit_us = transit;
         if (transit < st->transit_min_us) st->transit_min_us = transit;
+        if (in == 0) {
+            // ARRIVAL HISTOGRAM (web /api/transit): how long before its
+            // presentation time each packet reached this decode, 25 us bins,
+            // split by the parity of the packet's frame index / fpp -- a
+            // talker that sends two packets per 250 us wake (AVB16) shows up
+            // as two humps 125 us apart.
+            int b = transit < 0 ? 0 : transit / 25 + 1;
+            if (b >= AVTP_RX_HIST_BINS) b = AVTP_RX_HIST_BINS - 1;
+            g_avtp_rx_hist[(idx / nframes) & 1][b]++;
+        }
     }
 
     {   // diagnostic for the console: the first payload words of the last packet

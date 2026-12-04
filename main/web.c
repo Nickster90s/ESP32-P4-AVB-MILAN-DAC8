@@ -166,6 +166,31 @@ static esp_err_t status_get(httpd_req_t *req)
     return r;
 }
 
+// GET /api/transit[?reset=1]: the arrival histogram (avtp_rx.h) and the ring's
+// late counters, for the bench. Not used by the page.
+static esp_err_t transit_get(httpd_req_t *req)
+{
+    char *buf = malloc(4096);
+    if (!buf) return httpd_resp_send_500(req);
+    jb_stats_t jb; jb_get_stats(&jb);
+    int o = snprintf(buf, 4096, "{\"bin_us\":25,\"part_late_frames\":%u,\"late\":%u,\"dma_ahead_frames\":%u,\"fifo_frames\":%u,\"rate\":%u,\"hist\":[",
+                     (unsigned)jb.frames_part_late, (unsigned)jb.pkt_late, AP_DMA_AHEAD_FRAMES, AP_I2S_FIFO_FRAMES, (unsigned)rate_hz());
+    for (int h = 0; h < 2; h++) {
+        o += snprintf(buf + o, 4096 - o, "%s[", h ? "," : "");
+        for (int b = 0; b < AVTP_RX_HIST_BINS; b++)
+            o += snprintf(buf + o, 4096 - o, "%s%u", b ? "," : "", (unsigned)g_avtp_rx_hist[h][b]);
+        o += snprintf(buf + o, 4096 - o, "]");
+    }
+    o += snprintf(buf + o, 4096 - o, "]}");
+    char q[32];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && strstr(q, "reset=1"))
+        memset(g_avtp_rx_hist, 0, sizeof(g_avtp_rx_hist));
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t r = httpd_resp_send(req, buf, o);
+    free(buf);
+    return r;
+}
+
 static esp_err_t volume_post(httpd_req_t *req)
 {
     char q[64], v[16];
@@ -371,6 +396,7 @@ esp_err_t web_start(void)
         { .uri = "/api/volume",   .method = HTTP_POST, .handler = volume_post },
         { .uri = "/api/update",   .method = HTTP_POST, .handler = update_post },
         { .uri = "/api/previous", .method = HTTP_POST, .handler = previous_post },
+        { .uri = "/api/transit",  .method = HTTP_GET,  .handler = transit_get },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
         httpd_register_uri_handler(h, &uris[i]);

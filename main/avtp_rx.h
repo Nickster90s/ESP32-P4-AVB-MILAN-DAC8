@@ -55,6 +55,11 @@ typedef struct {
     int32_t  crf_ppb;          // CRF media clock against gPTP, last window
 } avtp_rx_stats_t;
 
+// Arrival before presentation, input 0: bin 0 = after it, bin b = (b-1)*25..b*25 us,
+// last bin = beyond. [0]/[1]: even / odd packet (frame index / fpp). web.c reads and clears.
+#define AVTP_RX_HIST_BINS 130
+extern uint32_t g_avtp_rx_hist[2][AVTP_RX_HIST_BINS];
+
 void avtp_rx_init(void);
 
 // Bind / unbind input `in` (0..AVTP_RX_N-1) to a stream ID. Control task.
