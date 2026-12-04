@@ -1,3 +1,4 @@
+#include "esp_timer.h"
 #include "audio_out.h"
 #include "app_config.h"
 #include "rate.h"
@@ -15,13 +16,23 @@
 static const char *TAG = "audio_out";
 
 static i2s_chan_handle_t s_tx;     // audio: BCK / WS / DOUT
-static uint32_t s_blocks;
+static volatile uint32_t s_blocks;  // TX interrupts (descriptors played)
 
-// Staging buffer, sized for the fastest rate and under-filled at the slower.
-static int32_t s_block[AP_DMA_FRAMES_MAX * AP_NCH];
-
-uint32_t audio_out_dma_depth_frames(void) { return rate_get()->dma_depth_frames; }
+// The DMA plays the ring itself (jitterbuf.h): DAC position is jb_playout_idx()
+// directly, so there is no depth to fold into the media clock's target. The
+// DMA's lead (read-ahead + FIFO) sits in the latency minimum instead (rate.c).
+uint32_t audio_out_dma_depth_frames(void) { return 0; }
 uint32_t audio_out_blocks(void) { return s_blocks; }
+
+// Every finished descriptor: the ring's position. The driver then zeroes the
+// buffer (auto_clear), so it plays silence next lap unless a packet lands.
+static bool IRAM_ATTR on_sent(i2s_chan_handle_t h, i2s_event_data_t *e, void *u)
+{
+    (void)h; (void)u;
+    jb_isr_sent(e->dma_buf);
+    s_blocks++;
+    return false;
+}
 
 static volatile uint32_t s_peak_out[AP_NCH];    // max |sample| sent to the DAC, 32-bit
 
@@ -50,7 +61,33 @@ void audio_out_take_peaks(uint32_t *out)
 // off the audio port's APLL. On the bench it read 33 % duty (odd divider),
 // and the DAC stayed silent with audio arriving at -5 dBFS on DIN1.
 #include "soc/i2s_periph.h"
+#include "soc/i2s_struct.h"
+#include "hal/i2s_ll.h"
+#include "hal/clk_tree_ll.h"
 #include "esp_rom_gpio.h"
+
+// ---------------------------------------------------------------------------
+// 96 kHz: BCK DIVIDER 2, set behind the driver's back
+// ---------------------------------------------------------------------------
+//
+// IDF's TDM master clocking is APLL -> MCLK (divider >= 2) -> BCK (divider
+// >= 3, rounded to an even 4 here for SCKI's duty cycle). At 96 kHz, BCK =
+// 256 fs = 24.576 MHz, and that chain needs a 196.6 MHz APLL -- over the
+// P4's 125 MHz ceiling, which is why ../stm32/ESP32-P4/p4-uac-pcm1690 stopped
+// at 48 kHz.
+//
+// The BCK >= 3 rule is the driver's, not the hardware's: i2s_tdm.c says data
+// goes wrong at <= 2 "while RECEIVING multiple slots". This port only
+// transmits. So the driver is configured for HALF the rate -- exactly the
+// verified 48 kHz clocking, APLL 98.304 MHz, MCLK 49.152 MHz, BCK divider 4 --
+// and the BCK divider is then rewritten to 2 before the channel is enabled
+// (i2s_ll_tx_start latches it). BCK = 24.576 MHz, still an even divider, so
+// still 50 % duty for SCKI; LRCK = 96 kHz. The APLL is at the same frequency
+// as at 48 kHz, so the media-clock trim range is unchanged too.
+static bool bck_halved(uint32_t hz)
+{
+    return 2ULL * AP_I2S_MCLK_MULTIPLE * hz > CLK_LL_APLL_MAX_HZ;
+}
 
 static void route_bck_to_scki(void)
 {
@@ -69,14 +106,17 @@ esp_err_t audio_out_init(void)
     const rate_profile_t *r = rate_get();
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num  = AP_DMA_DESC_NUM;
+    // THE RING: AP_RING_FRAMES of DMA buffers in a closed loop, 4096 frames =
+    // 85 ms at 48 kHz, 42 ms at 96 kHz. dma_frames only sets the interrupt
+    // rate (3000/s). auto_clear zeroes each buffer after it has played.
+    chan_cfg.dma_desc_num  = AP_RING_FRAMES / r->dma_frames;
     chan_cfg.dma_frame_num = r->dma_frames;
-    chan_cfg.auto_clear    = true;   // emit silence, not stale DMA, on underflow
+    chan_cfg.auto_clear    = true;
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &s_tx, NULL));
 
     i2s_tdm_config_t tdm_cfg = {
         .clk_cfg = {
-            .sample_rate_hz = r->hz,
+            .sample_rate_hz = bck_halved(r->hz) ? r->hz / 2 : r->hz,
             // APLL, not the default clock. This is the whole media clock: with
             // I2S_CLK_SRC_DEFAULT the sample rate is whatever the SoC's PLL
             // divides to and there is nothing to trim.
@@ -110,10 +150,13 @@ esp_err_t audio_out_init(void)
         },
     };
     tdm_cfg.slot_cfg.slot_bit_width = AP_SLOT_BIT_WIDTH;
-    // LRCK: IDF's Philips TDM default, unchanged. That is what the verified
-    // ../stm32 UAC firmware uses on this breakout with FMTDA 1000. (An earlier
-    // edit here flipped ws_pol from a reading of the datasheet figure; the
-    // working reference says the default is right.)
+    // LRCK starts the frame HIGH. The PCM1690's I2S-mode TDM begins the frame
+    // at the LRCK rising edge (one BCK later, the MSB of DAC1); IDF's Philips
+    // default starts it with LRCK low, so the DAC counted from mid-frame and
+    // played slot 1 on VOUT5: measured 2026-10-21, DC ch 1/2 on DAC pins 35/33
+    // (VOUT5+/VOUT6+). The ../stm32 UAC reference "worked" with the default
+    // because nobody checked which jack carried which channel.
+    tdm_cfg.slot_cfg.ws_pol         = true;
     tdm_cfg.slot_cfg.total_slot     = AP_NCH;
 
     // *** IF THIS CALL FAILS, READ THIS BEFORE DEBUGGING ANYTHING ELSE ***
@@ -141,54 +184,54 @@ esp_err_t audio_out_init(void)
         return err;
     }
 
+    if (bck_halved(r->hz)) {
+        uint32_t was = I2S0.tx_conf.tx_bck_div_num + 1;
+        if (was != 4) {
+            ESP_LOGE(TAG, "%s: expected the driver's BCK divider 4, found %u",
+                     r->label, (unsigned)was);
+            return ESP_ERR_INVALID_STATE;
+        }
+        i2s_ll_tx_set_bck_div_num(&I2S0, 2);
+        ESP_LOGW(TAG, "%s: BCK divider 4 -> 2 (APLL as at %u Hz)",
+                 r->label, (unsigned)(r->hz / 2));
+    }
+
+    // Registered before the channel starts: the first lap of interrupts is how
+    // the ring learns its buffer addresses (the DMA starts at descriptor 0).
+    jb_attach_dma(chan_cfg.dma_desc_num, chan_cfg.dma_frame_num);
+    const i2s_event_callbacks_t cbs = { .on_sent = on_sent };
+    i2s_channel_register_event_callback(s_tx, &cbs, NULL);
+
     // Audio port first (it sets the APLL), then the SCKI generator.
     route_bck_to_scki();
 
     ESP_LOGI(TAG, "I2S TDM8 @ %s: %d-bit slots, BCK %d fs = %.3f MHz",
              r->label, AP_SLOT_BIT_WIDTH, r->bck_fs,
              r->bck_fs * (double)r->hz / 1e6);
-    ESP_LOGI(TAG, "DMA %u frames x %u = %u frames / %.2f ms depth",
-             r->dma_frames, AP_DMA_DESC_NUM, r->dma_depth_frames,
+    ESP_LOGI(TAG, "DMA plays the ring: %u x %u frames; lead %u frames / %.2f ms",
+             (unsigned)chan_cfg.dma_desc_num, r->dma_frames, r->dma_depth_frames,
              r->dma_depth_frames * 1000.0 / r->hz);
     return ESP_OK;
 }
 
+// NOT an audio pump any more: the DMA plays the ring by itself. This is the
+// media clock's service loop (10 Hz) and the output meter, with no deadline --
+// a late wake-up costs nothing but a late servo update.
 static void audio_task(void *arg)
 {
     (void)arg;
-    const rate_profile_t *r = rate_get();
-    const uint32_t frames = r->dma_frames;
-    const size_t   bytes  = (size_t)frames * AP_NCH * sizeof(int32_t);
-    size_t written;
-
-    // Prime the DMA with silence so the converter has something valid to emit
-    // before the first packet lands.
-    memset(s_block, 0, bytes);
-    for (int i = 0; i < AP_DMA_DESC_NUM; i++) {
-        i2s_channel_write(s_tx, s_block, bytes, &written, portMAX_DELAY);
-    }
-
+    const TickType_t period = pdMS_TO_TICKS(1000 / AP_MCLK_UPDATE_HZ);
+    TickType_t last = xTaskGetTickCount();
     for (;;) {
-        jb_read(s_block, frames);
-
-        // Output meter: what goes to the DAC. Signal here and silence from the
-        // speaker means the DAC side (control port, wiring, power, AMUTEI).
-        for (uint32_t f = 0; f < frames; f++) {
-            for (int c = 0; c < AP_NCH; c++) {
-                int32_t v = s_block[f * AP_NCH + c];
-                uint32_t a = (uint32_t)(v < 0 ? -(int64_t)v : v);
-                if (a > s_peak_out[c]) s_peak_out[c] = a;
-            }
-        }
-
-        // BLOCKING WRITE IS THE PACING. i2s_channel_write returns when the DMA
-        // has room, so this loop runs at exactly the media clock rate and
-        // nothing else in the system decides when audio moves. Do not replace
-        // it with a timer, and do not add a queue in front of it.
-        i2s_channel_write(s_tx, s_block, bytes, &written, portMAX_DELAY);
-        s_blocks++;
-
+        vTaskDelayUntil(&last, period);
         mclk_tick();
+
+        // Output meter: the buffer the DMA is playing now. Signal here and
+        // silence from the speaker means the DAC side (control port, wiring,
+        // power, AMUTEI).
+        uint32_t pk[AP_NCH];
+        jb_peek_peaks(pk);
+        for (int c = 0; c < AP_NCH; c++) if (pk[c] > s_peak_out[c]) s_peak_out[c] = pk[c];
     }
 }
 
@@ -201,7 +244,9 @@ esp_err_t audio_out_start(void)
 
     pcm1690_start();
 
+    // Core 1 here (the AoIP DAC8 ran it on core 0): core 0 is the Ethernet
+    // receive core, and this loop has no deadline.
     BaseType_t ok = xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL,
-                                            AP_PRIO_I2S, NULL, AP_CORE_AUDIO);
+                                            AP_PRIO_MCLK, NULL, AP_CORE_CONTROL);
     return ok == pdPASS ? ESP_OK : ESP_FAIL;
 }

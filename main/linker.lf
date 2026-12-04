@@ -1,0 +1,8 @@
+# The receive path runs from RAM (AVB16: from flash, code fetched again after
+# a burst of rarely-run code cost the audio task 0.7-0.9 ms instead of 0.2).
+[mapping:avbdac8_audio]
+archive: libmain.a
+entries:
+    avtp_rx (noflash)
+    jitterbuf (noflash)
+    media_clock (noflash)

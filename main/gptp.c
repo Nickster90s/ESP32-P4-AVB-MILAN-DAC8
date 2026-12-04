@@ -4,7 +4,6 @@
 #include "ptp_servo.h"
 #include "avb_util.h"
 #include "app_config.h"
-#include "telem.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -216,9 +215,6 @@ static void apply_servo(int64_t offset_ns)
     g_gptp.rate_ppb      = s_servo.rate_ppb;
     g_gptp.servo_updates = s_servo.updates;
 
-    telem_push(TELEM_T_PTP, g_gptp.locked ? TELEM_F_LOCKED : 0,
-               (int32_t)s_servo.filtered_ns, (int32_t)offset_ns,
-               ppb, (int32_t)g_gptp.mean_path_delay_ns);
 }
 
 // ACQUISITION ORDER, as on the AoIP receiver, each stage as early as it can:

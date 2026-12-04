@@ -20,20 +20,27 @@
 
 typedef struct {
     uint32_t hz;                // 48000 or 96000
-    uint16_t fpp;               // frames per packet we request  (hz / 3000)
+    uint16_t fpp;               // frames per class A AAF packet (hz / 8000)
     uint16_t dma_frames;        // frames per DMA descriptor     (hz / 3000)
-    uint16_t dma_depth_frames;  // dma_frames * AP_DMA_DESC_NUM
+    uint16_t dma_depth_frames;  // DMA lead: read-ahead + I2S FIFO
     uint32_t dma_depth_us;
     uint16_t scki_fs;           // 512 at 48k, 256 at 96k -- same Hz either way
     uint16_t bck_fs;            // 256, always
     uint8_t  pcm1690_fmt;       // 0x06 TDM, 0x08 high-speed TDM
-    uint32_t latency_min_us;    // dma_depth_us + margin
+    uint32_t latency_min_us;    // lowest extra receive latency (0)
     const char *label;
 } rate_profile_t;
 
 // Read the selection pin and latch the profile. Call this FIRST in app_main,
 // before any audio or network hardware is configured.
+// Call after nvs_flash_init(): a rate set from the controller lives in NVS.
 esp_err_t rate_select(void);
+
+// Rates this build can run: 48 and 96 kHz (SCKI = BCK; 96k via BCK divider 2, audio_out.c).
+bool rate_supported(uint32_t hz);
+
+// Store `hz` as the rate to boot at; takes effect after a restart.
+esp_err_t rate_request(uint32_t hz);
 
 const rate_profile_t *rate_get(void);
 

@@ -1,9 +1,19 @@
 # ESP-IDF build output and generated files
 build/
+build-p4v3/
 managed_components/
 sdkconfig
 sdkconfig.old
+sdkconfig.p4v3
+sdkconfig.p4v3.old
 
 # Python
 __pycache__/
 *.pyc
+
+# Signing key and update URL: never in git. Release output: on the update server.
+.secrets/
+dist/
+
+# Hive logs dropped in the project dir
+*.log

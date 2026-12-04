@@ -1,33 +1,32 @@
-// IEEE 1722.1 AVDECC entity for a Milan listener: ADP, AECP (AEM + Milan
-// vendor unique), ACMP with Milan binding and probing.
+// IEEE 1722.1 AVDECC entity for a Milan listener (the AVB DAC8): ADP, AECP
+// (AEM + Milan vendor unique), ACMP with Milan binding and probing. Derived
+// from AVB16's talker + listener entity; the talker parts are compiled out.
 //
-// Entity model (listener only -- this is a DAC):
+// Entity model:
 //
-//   ENTITY
+//   ENTITY "N-Series AVB DAC8"
 //   CONFIGURATION 0
-//     AUDIO_UNIT 0 (48 kHz)
-//       STREAM_PORT_INPUT 0
-//     STREAM_INPUT 0   "Audio Input"        AAF, 1..8 ch, 32/24-bit
-//     STREAM_INPUT 1   "Media Clock Input"  CRF 48 kHz
+//     AUDIO_UNIT 0 (48 / 96 kHz, one per boot)
+//       STREAM_PORT_INPUT 0   8 AUDIO_CLUSTERs "DAC 1".."DAC 8", AUDIO_MAP 0
+//     STREAM_INPUT 0   "Input 1-8"           AAF 1/2/4/6/8 ch 32-bit, AM824 8 ch -> DAC 1-8
+//     STREAM_INPUT 1   "Media Clock Input"   CRF 48 kHz
 //     AVB_INTERFACE 0
 //     CLOCK_SOURCE 0   Internal (gPTP-derived)
-//     CLOCK_SOURCE 1   Audio Input stream
-//     CLOCK_SOURCE 2   Media Clock Input stream
+//     CLOCK_SOURCE 1   Media Clock Input stream (CRF)
+//     CLOCK_SOURCE 2   Input 1-8 stream (AAF / AM824)
 //     CLOCK_DOMAIN 0
+//     CONTROL 0        Identify
 //     LOCALE 0 / STRINGS 0
 //
-// Stream channel n plays on DAC output n+1. No AUDIO_CLUSTER / AUDIO_MAP yet
-// (the FPGA endpoint shipped the same way and Hive accepted it); per-channel
-// routing is a later addition.
+// MILAN BINDING (Milan 5.5, listener): a controller's BIND_RX names only the
+// talker entity and stream index. We answer at once, store the binding (it
+// survives reboot), and PROBE the talker ourselves to learn stream_id and
+// destination MAC.
 //
-// MILAN BINDING (Milan 5.5): a controller's CONNECT_RX (BIND_RX) names only
-// the talker entity and stream index. We answer at once, store the binding
-// (it survives reboot), and PROBE the talker ourselves with CONNECT_TX
-// (PROBE_TX) to learn stream_id and destination MAC -- whenever the talker is
-// present on ADP, again after it reboots, and every few seconds while it does
-// not answer. The FPGA deferred the controller's response until the talker
-// answered (plain 1722.1); Milan wants the answer now and the probing status
-// reported in GET_STREAM_INFO.
+// TALKER (Milan 5.3.7): an output's destination MAC comes from MAAP. It is
+// declared on MSRP while a listener has probed it in the last 15 s or a
+// Listener attribute is registered for it, and SENDS only while that Listener
+// registration is Ready or ReadyFailed.
 
 #ifndef AVDECC_H
 #define AVDECC_H
@@ -36,13 +35,17 @@
 #include <stdbool.h>
 #include "esp_err.h"
 
+// LISTENER ONLY (the AVB DAC8): one AAF input, the CRF input, no outputs.
+// avdecc.c keeps AVB16's talker side behind AVDECC_TALKER.
 #define AVDECC_N_INPUTS     2
-#define AVDECC_INPUT_AAF    0
+#define AVDECC_N_AAF        1
 #define AVDECC_INPUT_CRF    1
+#define AVDECC_N_OUTPUTS    0
+#define AVDECC_TALKER       (AVDECC_N_OUTPUTS > 0)
 
 #define AVDECC_CLK_INTERNAL 0
-#define AVDECC_CLK_AAF      1
-#define AVDECC_CLK_CRF      2
+#define AVDECC_CLK_CRF      1
+#define AVDECC_CLK_AAF0     2
 
 // Milan probing status (GET_STREAM_INFO / GET_STREAM_INPUT_INFO_EX)
 #define PROBING_DISABLED    0
@@ -66,14 +69,26 @@ typedef struct {
 } avdecc_input_info_t;
 
 typedef struct {
+    uint8_t  stream_id[8];
+    bool     dest_valid;            // MAAP has given us an address
+    uint8_t  dest_mac[6];
+    bool     declared;              // TalkerAdvertise on MSRP
+    uint8_t  listener;              // MSRP_LISTENER_* registered for it
+    bool     streaming;
+    uint32_t probes_rx;             // PROBE_TX received
+    uint32_t offset_ns;             // presentation time offset (max transit time)
+} avdecc_output_info_t;
+
+typedef struct {
     uint32_t adp_tx, adp_rx, aecp_rx, aecp_tx, acmp_rx, acmp_tx;
     uint32_t unsol_tx;
     uint16_t clock_source;
     bool     clock_locked;
     uint8_t  unsol_controllers;
+    bool     identify;
 } avdecc_stats_t;
 
-// Bind / unbind a stream on the data path. Called on the AVB control task.
+// Bind / unbind a received stream on the data path. AVB control task.
 typedef void (*avdecc_stream_cb_t)(int input, const uint8_t *stream_id, const uint8_t *dest_mac);
 
 esp_err_t avdecc_init(const uint8_t mac[6], avdecc_stream_cb_t on_bind, avdecc_stream_cb_t on_unbind);
@@ -83,14 +98,28 @@ void avdecc_poll(void);                                // every ~10 ms from the 
 
 // SRP saw a TalkerAdvertise: refresh MSRP-derived stream info.
 void avdecc_talker_advertised(const uint8_t *stream_id, const uint8_t *dest_mac);
+// SRP: the Listener registration for one of our outputs changed.
+void avdecc_listener_changed(int output, uint8_t decl);
+// MAAP: our destination addresses became valid / were lost.
+void avdecc_maap_changed(bool valid);
 
 void avdecc_get_input(int input, avdecc_input_info_t *out);
+void avdecc_get_output(int output, avdecc_output_info_t *out);
 void avdecc_get_stats(avdecc_stats_t *out);
 const uint8_t *avdecc_entity_id(void);
 const char *avdecc_entity_name(void);
 void avdecc_set_entity_name(const char *name);
 
-// Forget both bindings (console escape hatch for a stale saved state).
+// Bind input `input` to a talker stream, as a controller's BIND_RX would (console).
+void avdecc_bind_input(int input, const uint8_t talker_id[8], uint16_t talker_uid);
+
+// Clock source 0..2, as a controller's SET_CLOCK_SOURCE would (console).
+void avdecc_set_clock_source(int src);
+
+// Print the other entities heard on ADP (console).
+void avdecc_print_entities(void);
+
+// Forget all bindings (console escape hatch for a stale saved state).
 void avdecc_unbind_all(void);
 
 #endif // AVDECC_H

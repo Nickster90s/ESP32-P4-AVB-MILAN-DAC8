@@ -1,139 +1,163 @@
+#include "eth_ts.h"
+#include "esp_heap_caps.h"
 // UART console.
 //
-// The escape hatch: anything that can take the device off the network or
-// wedge a binding must be reachable from here without the network.
+// The escape hatch. RX_GATE.md's third safety layer was "the console is the
+// escape hatch -- a MAC filter cannot lock it out"; the same reasoning applies
+// to anything here that can take the device off the network. Keep every
+// dangerous knob reachable from this file.
 
 #include "console.h"
 #include "rate.h"
 #include "app_config.h"
 #include "media_clock.h"
 #include "mclk_hw.h"
-#include "pcm1690.h"
 #include "gptp.h"
 #include "srp.h"
+#include "avb.h"
 #include "avdecc.h"
 #include "avtp_rx.h"
-#include "avb.h"
-#include "eth_ts.h"
 #include "jitterbuf.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
-#include "esp_system.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+
+static const char *TAG = "console";
 
 static void help(void)
 {
     printf(
       "\n"
-      "  s            status\n"
-      "  a [0|1]      media clock phase loop: disarm / arm (toggle if no arg)\n"
-      "  o <us>       output offset against presentation time, +-%d us\n"
+      "  s            stats summary\n"
+      "  l <us>       extra receive latency on top of presentation time, %u..%u us\n"
+      "  a <0|1>      DAC phase loop off / on (feed-forward stays)\n"
+      "  y <rx> <tx>  PHY timestamp latency, ns (gPTP link delay correction)\n"
       "  r            re-anchor the playout pointer now\n"
-      "  y <rx> <tx>  timestamp latency, ns (MAC to wire), e.g. 'y 300 100'\n"
       "  n <name>     entity name\n"
-      "  u            forget both stream bindings (stale saved state)\n"
-      "  m [0|1]      DAC mute\n"
+      "  e            AVDECC entities heard on the network\n"
+      "  c <in> <eid> <idx>  bind input 0 (audio) or 1 (CRF) to talker <eid> stream <idx> (as BIND_RX)\n"
+      "  u            forget all input bindings\n"
+      "  E            restart the EMAC (as the RX watchdog does)\n"
+      "  m [0|1]      mute the DAC outputs (not stored)\n"
       "  b            reboot\n"
-      "  ?            this help\n\n", AP_OFFSET_US_MAX);
+      "  C <n>        clock source: 0 internal (gPTP), 1 CRF input, 2 input 1-8 (as the controller would)\n"
+      "  R <hz>       sample rate (48000 / 96000), stored, then reboot\n"
+      "  ?            this help\n\n",
+      (unsigned)rate_get()->latency_min_us, AP_LATENCY_US_MAX);
 }
 
-static const char *probing_name(uint8_t p)
+static void health(void)
 {
-    static const char *const n[] = { "disabled", "passive", "active", "completed" };
-    return p < 4 ? n[p] : "?";
+    // Where receive-side stalls have to be diagnosed from: heap (IDF mallocs
+    // every received frame from internal DMA-capable RAM) and the state of
+    // IDF's emac_rx task.
+    TaskHandle_t rx = xTaskGetHandle("emac_rx");
+    static const char *states[] = { "running", "ready", "BLOCKED", "suspended", "deleted", "invalid" };
+    eTaskState ts = rx ? eTaskGetState(rx) : eInvalid;
+    eth_ts_mac_dump();
+    uint32_t dst, mf, of; eth_ts_rx_diag(&dst, &mf, &of);
+    printf("  rx dma    state %u (3 waiting, 4 SUSPENDED no-desc, 0 stopped)  missed %u  fifo overflow %u\n",
+           (unsigned)dst, (unsigned)mf, (unsigned)of);
+    printf("  heap      internal free %u  min %u  largest %u | dma free %u largest %u\n"
+           "  emac_rx   %s  stack hwm %u   rx kicks %u  emac restarts %u  phy resets %u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+           rx ? states[ts < 6 ? ts : 5] : "not found",
+           rx ? (unsigned)uxTaskGetStackHighWaterMark(rx) : 0,
+           (unsigned)eth_ts_rx_kicks(), (unsigned)eth_ts_rx_restarts(), (unsigned)eth_ts_phy_resets());
 }
 
-static void print_input(const char *label, int i)
+static void stats(void)
 {
-    avdecc_input_info_t in;
-    avdecc_get_input(i, &in);
-    if (!in.bound) { printf("  %-8s unbound\n", label); return; }
-    printf("  %-8s talker %02x%02x%02x%02x%02x%02x%02x%02x[%u] %s  probing %s (acmp %u, %u probes)\n",
-           label, in.talker_id[0], in.talker_id[1], in.talker_id[2], in.talker_id[3],
-           in.talker_id[4], in.talker_id[5], in.talker_id[6], in.talker_id[7],
-           (unsigned)in.talker_uid, in.talker_present ? "present" : "not seen",
-           probing_name(in.probing), in.acmp_status, (unsigned)in.probes_sent);
-    if (in.connected)
-        printf("           stream %02x%02x%02x%02x%02x%02x:%02x%02x -> %02x:%02x:%02x:%02x:%02x:%02x"
-               "  msrp talker %s\n",
-               in.stream_id[0], in.stream_id[1], in.stream_id[2], in.stream_id[3],
-               in.stream_id[4], in.stream_id[5], in.stream_id[6], in.stream_id[7],
-               in.dest_mac[0], in.dest_mac[1], in.dest_mac[2],
-               in.dest_mac[3], in.dest_mac[4], in.dest_mac[5],
-               srp_listener_talker_seen(i) ? "registered" : "NOT SEEN");
-}
-
-static void status(void)
-{
+    health();
     jb_stats_t jb; jb_get_stats(&jb);
-    avtp_rx_stats_t a; avtp_rx_get_stats(&a);
-    avb_rx_stats_t rx; avb_get_rx_stats(&rx);
-    srp_stats_t sp; srp_get_stats(&sp);
-    avdecc_stats_t ad; avdecc_get_stats(&ad);
-
-    printf("\n  entity    \"%s\"  %02x%02x%02x%02x%02x%02x%02x%02x  link %s\n",
-           avdecc_entity_name(),
-           avdecc_entity_id()[0], avdecc_entity_id()[1], avdecc_entity_id()[2],
-           avdecc_entity_id()[3], avdecc_entity_id()[4], avdecc_entity_id()[5],
-           avdecc_entity_id()[6], avdecc_entity_id()[7], eth_ts_link_up() ? "up" : "DOWN");
-    printf("  gPTP      %s%s  offset %lld ns  link delay %lld ns  nrr %d ppb  rate %d ppb  steps %u\n",
-           g_gptp.locked ? "LOCKED" : (g_gptp.have_master ? "acquiring" : "no master"),
-           g_gptp.as_capable ? ", asCapable" : ", NOT asCapable",
-           (long long)g_gptp.offset_ns, (long long)g_gptp.mean_path_delay_ns,
-           (int)g_gptp.nrr_ppb, (int)g_gptp.rate_ppb, (unsigned)g_gptp.step_count);
-    printf("            sync %u  fup %u  announce %u  pdelay req in %u / resp out %u  "
-           "our req %u / resp in %u  timeouts %u\n",
+    const rate_profile_t *r = rate_get();
+    int32_t lrx, ltx; eth_ts_get_latency_ns(&lrx, &ltx);
+    printf("\n"
+           "  rate      %s, %u frames per AAF packet  %s\n"
+           "  gptp      %s%s  offset %lld ns  path %lld ns  nrr %d ppb  rate %d ppb  steps %u  phase shifts %u\n"
+           "            sync %u fup %u ann %u  pdelay req rx %u / tx %u  resp rx %u / tx %u  timeouts %u  no hw ts %u\n"
+           "            gm %02x%02x%02x%02x%02x%02x%02x%02x  ts latency rx %d tx %d ns\n"
+           "  timeline  %+d ppb against gPTP  source %d  ref error %d/256 frames  %s\n"
+           "  ring      level %d frames  underruns %u  late %u  part-late %u  future %u  steps %u  extra latency %u us\n",
+           r->label, r->fpp, rate_is_pinned() ? "pinned at build time" : "from NVS or default",
+           g_gptp.locked ? "LOCKED" : g_gptp.have_master ? "master, not locked" : "NO MASTER",
+           g_gptp.as_capable ? "" : " (not asCapable)",
+           (long long)g_gptp.offset_ns, (long long)g_gptp.mean_path_delay_ns, (int)g_gptp.nrr_ppb,
+           (int)g_gptp.rate_ppb, (unsigned)g_gptp.step_count, (unsigned)g_gptp.phase_shifts,
            (unsigned)g_gptp.rx_sync, (unsigned)g_gptp.rx_followup, (unsigned)g_gptp.rx_announce,
-           (unsigned)g_gptp.rx_pdelay_req, (unsigned)g_gptp.tx_pdelay_resp,
-           (unsigned)g_gptp.tx_pdelay_req, (unsigned)g_gptp.rx_pdelay_resp,
-           (unsigned)g_gptp.pdelay_timeouts);
-    if (g_gptp.gm_valid)
-        printf("            GM %02x%02x%02x%02x%02x%02x%02x%02x  prio %u  class %u  steps removed %u\n",
-               g_gptp.gm_id[0], g_gptp.gm_id[1], g_gptp.gm_id[2], g_gptp.gm_id[3],
-               g_gptp.gm_id[4], g_gptp.gm_id[5], g_gptp.gm_id[6], g_gptp.gm_id[7],
-               g_gptp.gm_priority1, g_gptp.gm_class, g_gptp.gm_steps_removed);
-    printf("  SRP       domain %s prio %u vid %u  tx %u rx %u  leaveall %u  talker adv %u failed %u\n",
-           sp.domain_received ? "heard" : "default", sp.sr_prio, sp.sr_vid,
+           (unsigned)g_gptp.rx_pdelay_req, (unsigned)g_gptp.tx_pdelay_req,
+           (unsigned)g_gptp.rx_pdelay_resp, (unsigned)g_gptp.tx_pdelay_resp,
+           (unsigned)g_gptp.pdelay_timeouts, (unsigned)g_gptp.no_hw_ts,
+           g_gptp.gm_id[0], g_gptp.gm_id[1], g_gptp.gm_id[2], g_gptp.gm_id[3],
+           g_gptp.gm_id[4], g_gptp.gm_id[5], g_gptp.gm_id[6], g_gptp.gm_id[7], (int)lrx, (int)ltx,
+           (int)mclk_timeline_ppb(), mclk_get_source(), (int)mclk_ref_error_q8(), mclk_ref_locked() ? "locked" : "NOT locked",
+           (int)jb.level_frames, (unsigned)jb.frames_underrun, (unsigned)jb.pkt_late,
+           (unsigned)jb.frames_part_late, (unsigned)jb.pkt_future, (unsigned)jb.playout_steps,
+           (unsigned)mclk_get_latency_us());
+
+    srp_stats_t sp; srp_get_stats(&sp);
+    avb_rx_stats_t ar; avb_get_rx_stats(&ar);
+    avdecc_stats_t ad; avdecc_get_stats(&ad);
+    printf("  srp       domain %s class %u prio %u vid %u  tx %u rx %u  leaveall %u  talker adv %u failed %u  listener %u (ours %u)\n"
+           "  avdecc    adp tx %u rx %u  aecp rx %u tx %u  acmp rx %u tx %u  unsol %u to %u controllers  clock %s %s\n"
+           "  l2 rx     ptp %u crf %u control %u msrp %u maap %u  aaf (slow path) %u  dropped %u\n",
+           sp.domain_received ? "from bridge" : "default", sp.sr_class, srp_class_a_prio(), srp_class_a_vid(),
            (unsigned)sp.tx_pdus, (unsigned)sp.rx_pdus, (unsigned)sp.rx_leaveall,
-           (unsigned)sp.rx_talker_adv, (unsigned)sp.rx_talker_failed);
-    printf("  AVDECC    clock source %u %s  aecp %u/%u  acmp %u/%u  unsol %u ctl, %u sent\n",
-           ad.clock_source, ad.clock_locked ? "locked" : "unlocked",
-           (unsigned)ad.aecp_rx, (unsigned)ad.aecp_tx, (unsigned)ad.acmp_rx,
-           (unsigned)ad.acmp_tx, ad.unsol_controllers, (unsigned)ad.unsol_tx);
-    print_input("audio", AVDECC_INPUT_AAF);
-    print_input("clock", AVDECC_INPUT_CRF);
-    printf("  AAF       %u pkts  %u ch x %u-bit, %u frames/pkt  seq err %u  bad fmt %u  resync %u\n"
-           "            arrives %d us before PT (min %d)  talker rate %d ppb\n",
-           (unsigned)a.aaf_packets, a.aaf_channels, a.aaf_bit_depth, a.aaf_frames_per_pkt,
-           (unsigned)a.aaf_seq_errors, (unsigned)a.aaf_bad_format, (unsigned)a.aaf_resyncs,
-           (int)a.aaf_transit_us, (int)(a.aaf_transit_min_us == INT32_MAX ? 0 : a.aaf_transit_min_us),
-           (int)a.aaf_ppb);
-    printf("  CRF       %u pkts  seq err %u  %u Hz / %u  rate %d ppb\n",
-           (unsigned)a.crf_packets, (unsigned)a.crf_seq_errors, (unsigned)a.crf_base_hz,
-           a.crf_ts_interval, (int)a.crf_ppb);
-    printf("  mclk      %s %s %s  timeline %s  err %d ns (%d frames)  ff %d ppb (talker %d)  "
-           "phase %d ppb  anchors %u  steps %u\n",
-           g_mclk.armed ? "ARMED" : "disarmed", g_mclk.anchored ? "anchored" : "unanchored",
-           g_mclk.locked ? "LOCKED" : "unlocked", g_mclk.on_stream ? "stream PT" : "gPTP",
-           (int)g_mclk.error_ns, (int)g_mclk.error_frames, (int)g_mclk.ppb_ff,
-           (int)g_mclk.ppb_talker, (int)g_mclk.ppb_applied, (unsigned)g_mclk.anchors,
-           (unsigned)g_mclk.reset_steps);
-    printf("  buffer    level %d frames  underruns %u  late %u  early %u\n",
-           (int)jb.level_frames, (unsigned)jb.frames_underrun,
-           (unsigned)jb.pkt_late, (unsigned)jb.pkt_future);
-    printf("  rx        ptp %u  aaf %u  crf %u  control %u  msrp %u  dropped %u\n\n",
-           (unsigned)rx.ptp, (unsigned)rx.aaf, (unsigned)rx.crf, (unsigned)rx.control,
-           (unsigned)rx.msrp, (unsigned)rx.control_dropped);
+           (unsigned)sp.rx_talker_adv, (unsigned)sp.rx_talker_failed, (unsigned)sp.rx_listener,
+           (unsigned)sp.rx_listener_ours,
+           (unsigned)ad.adp_tx, (unsigned)ad.adp_rx, (unsigned)ad.aecp_rx, (unsigned)ad.aecp_tx,
+           (unsigned)ad.acmp_rx, (unsigned)ad.acmp_tx, (unsigned)ad.unsol_tx, ad.unsol_controllers,
+           ad.clock_source == 1 ? "CRF input" : ad.clock_source == 2 ? "input 1-8" : "internal", ad.clock_locked ? "locked" : "UNLOCKED",
+           (unsigned)ar.ptp, (unsigned)ar.crf, (unsigned)ar.control, (unsigned)ar.msrp, (unsigned)ar.maap,
+           (unsigned)ar.aaf_copied, (unsigned)ar.control_dropped);
+
+    avtp_rx_stats_t rx; avtp_rx_get_stats(&rx);
+    for (int i = 0; i < AVDECC_N_INPUTS; i++) {
+        avdecc_input_info_t in; avdecc_get_input(i, &in);
+        const avtp_rx_in_stats_t *s = &rx.in[i];
+        printf("  in%d       %s  talker %02x%02x%02x%02x%02x%02x%02x%02x[%u] %s  probing %u (acmp %u, %u probes, %u timeouts)%s\n",
+               i, in.connected ? "CONNECTED" : in.bound ? "bound" : "unbound",
+               in.talker_id[0], in.talker_id[1], in.talker_id[2], in.talker_id[3],
+               in.talker_id[4], in.talker_id[5], in.talker_id[6], in.talker_id[7],
+               (unsigned)in.talker_uid, in.talker_present ? "present" : "not seen",
+               in.probing, in.acmp_status, (unsigned)in.probes_sent, (unsigned)in.probe_timeouts,
+               srp_listener_talker_seen(i) ? "  msrp talker registered" : "");
+        printf("            fmt 0x%02x depth/sfc/nsr %u  ", s->format, s->bit_depth);
+        printf("pkts %u  %uch x%u  seq err %u  resync %u  late %u  early %u  bad fmt %u  tv clear %u  transit %d (min %d) us\n",
+               (unsigned)s->packets, s->channels, s->frames_per_pkt, (unsigned)s->seq_errors,
+               (unsigned)s->resyncs, (unsigned)s->late, (unsigned)s->early, (unsigned)s->bad_format,
+               (unsigned)s->tv_clear, (int)s->transit_us, (int)(s->transit_min_us == INT32_MAX ? 0 : s->transit_min_us));
+    }
+    { extern uint32_t g_rx_kind[5]; extern uint8_t g_rx_last_other[20];
+      printf("  aaf       for other streams %u  | eth frames total %u: ip %u arp %u vlan %u other %u aaf-peek %u\n",
+             (unsigned)rx.aaf_other_stream, (unsigned)eth_ts_rx_frames(), (unsigned)g_rx_kind[0], (unsigned)g_rx_kind[1],
+             (unsigned)g_rx_kind[2], (unsigned)g_rx_kind[3], (unsigned)g_rx_kind[4]);
+      printf("  last tagged:"); for (int i = 0; i < 20; i++) printf(" %02x", g_rx_last_other[i]); printf("\n"); }
+    { extern uint32_t g_rx_raw[8]; uint32_t pk[AP_NCH]; avtp_rx_take_peaks(pk);
+      printf("  raw words (LE loads):"); for (int i = 0; i < 8; i++) printf(" %08x", (unsigned)g_rx_raw[i]);
+      printf("\n  rx peaks:"); for (int i = 0; i < AP_NCH; i++) printf(" %u", (unsigned)pk[i]); printf("\n"); }
+    if (rx.crf_base_hz)
+        printf("  crf in    base %u Hz  interval %u  rate %d ppb against gPTP\n",
+               (unsigned)rx.crf_base_hz, rx.crf_ts_interval, (int)rx.crf_ppb);
+    printf("  dac       %s  error %d frames  ff %d ppb  phase %d ppb (wants %d)  steps %u  anchors %u  read retries %u  apll lsb %u ppb\n",
+           g_mclk.armed ? "ARMED" : "disarmed", (int)g_mclk.error_frames, (int)g_mclk.ppb_ff,
+           (int)g_mclk.ppb_applied, (int)g_mclk.phase_ppb_target, (unsigned)g_mclk.reset_steps,
+           (unsigned)g_mclk.anchors, (unsigned)g_mclk.read_retries, (unsigned)mclk_hw_lsb_ppb());
+    printf("\n");
 }
 
 static void console_task(void *arg)
 {
     (void)arg;
     char line[96];
-    printf("\nAVB DAC8 -- '?' for help\n");
+    printf("\nAVB16 -- '?' for help\n");
 
     for (;;) {
         if (!fgets(line, sizeof(line), stdin)) {
@@ -148,32 +172,47 @@ static void console_task(void *arg)
         arg[strcspn(arg, "\r\n")] = 0;
 
         switch (cmd) {
-        case 's': status(); break;
+        case 's': stats(); break;
         case '?': help(); break;
-        case 'a': mclk_arm(*arg ? (atoi(arg) != 0) : !mclk_is_armed()); break;
-        case 'o':
-            if (*arg) mclk_set_offset_us(atoi(arg));
-            printf("offset %d us\n", (int)mclk_get_offset_us());
+        case 'l':
+            if (*arg) mclk_set_latency_us((uint32_t)atoi(arg));
+            printf("latency %u us\n", (unsigned)mclk_get_latency_us());
             break;
         case 'r': mclk_anchor(); break;
-        case 'y': {
-            int32_t rx_ns, tx_ns;
-            eth_ts_get_latency_ns(&rx_ns, &tx_ns);
-            if (*arg) {
-                char *end;
-                rx_ns = strtol(arg, &end, 10);
-                tx_ns = strtol(end, NULL, 10);
-                eth_ts_set_latency_ns(rx_ns, tx_ns);
-            }
-            printf("timestamp latency rx %d ns, tx %d ns\n", (int)rx_ns, (int)tx_ns);
-            break;
-        }
         case 'n':
             if (*arg) { avdecc_set_entity_name(arg); printf("name -> %s\n", arg); }
             break;
+        case 'e': avdecc_print_entities(); break;
+        case 'a': mclk_arm(atoi(arg) != 0); break;
+        case 'D': { extern volatile int g_srp_dump; g_srp_dump = *arg ? atoi(arg) : 10; break; }
+        case 'c': {                                  // c <input> <talker entity id, 16 hex> <talker stream index>
+            int in = -1; char hex[20] = {0}; unsigned uid = 0;
+            if (sscanf(arg, "%d %16s %u", &in, hex, &uid) == 3 && strlen(hex) == 16) {
+                uint8_t tid[8];
+                for (int i = 0; i < 8; i++) { char b[3] = { hex[2 * i], hex[2 * i + 1], 0 }; tid[i] = (uint8_t)strtoul(b, NULL, 16); }
+                avdecc_bind_input(in, tid, (uint16_t)uid);
+                printf("binding input %d to %s[%u]\n", in, hex, uid);
+            } else printf("c <input 0..2> <talker entity id, 16 hex digits> <stream index>\n");
+            break;
+        }
         case 'u': avdecc_unbind_all(); printf("bindings cleared\n"); break;
-        case 'm': pcm1690_set_mute(*arg ? (atoi(arg) != 0) : true); break;
-        case 'b': esp_restart(); break;
+        case 'y': {
+            int rxl = 0, txl = 0;
+            if (sscanf(arg, "%d %d", &rxl, &txl) == 2) eth_ts_set_latency_ns(rxl, txl);
+            int32_t a, b; eth_ts_get_latency_ns(&a, &b);
+            printf("ts latency rx %d tx %d ns\n", (int)a, (int)b);
+            break;
+        }
+        case 'b': eth_ts_reboot(); break;
+        case 'C':                                    // C <0|1|2>: clock source, as SET_CLOCK_SOURCE (stored, controllers told)
+            avdecc_set_clock_source(atoi(arg));
+            break;
+        case 'R':                                    // R <hz>: sample rate for the next boot, then reboot
+            if (*arg && rate_request((uint32_t)atoi(arg)) == ESP_OK) { printf("rate -> %s Hz, rebooting\n", arg); vTaskDelay(pdMS_TO_TICKS(100)); eth_ts_reboot(); }
+            else printf("R 48000 | R 96000\n");
+            break;
+        case 'E': eth_ts_force_restart(); break;
+        case 'm': jb_set_mute(*arg ? (atoi(arg) != 0) : true); break;
         case '\n': case '\r': case 0: break;
         default: printf("? '%c'\n", cmd); break;
         }
@@ -185,5 +224,6 @@ esp_err_t console_start(void)
     setvbuf(stdin, NULL, _IONBF, 0);
     BaseType_t ok = xTaskCreatePinnedToCore(console_task, "console", 4096, NULL,
                                             AP_PRIO_CONTROL - 1, NULL, AP_CORE_CONTROL);
+    (void)TAG;
     return ok == pdPASS ? ESP_OK : ESP_FAIL;
 }

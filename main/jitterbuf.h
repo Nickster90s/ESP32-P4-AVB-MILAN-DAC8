@@ -1,14 +1,22 @@
-// Timestamp-indexed jitter buffer: the whole receive data plane.
+// Timestamp-indexed jitter buffer that the I2S DMA PLAYS DIRECTLY.
 //
-// One ring addressed by ABSOLUTE media sample index. For AVB that index is
-// derived from the AAF presentation time on the first packet of a stream
-// (gPTP ns x fs) and then advanced by the frame count, so it stays continuous
-// even when the talker's media clock is not gPTP-derived (see avtp_rx.c).
+// One ring, shared by every flow, addressed by ABSOLUTE sample index on the media timeline (media_clock.c). All
+// flows on a device share one media timeline, so a per-flow ring would only
+// re-derive the same index with more bookkeeping. This is the shape inferno
+// uses (ring_buffer.rs) and it is the right one.
 //
-// Single writer (the EMAC receive task, via avtp_rx), single reader (the
-// audio_out task). The
-// only shared mutable state is two 64-bit counters, guarded by a spinlock
-// because a 32-bit core tears a 64-bit read.
+// The ring IS the I2S driver's DMA buffers: N descriptors of F frames in a
+// closed loop that the DMA walks forever. A packet is written straight to the
+// slot where its samples will be played -- timestamp + latency -- and the
+// driver zeroes each buffer once it has been played (auto_clear), so an
+// unwritten slot plays silence and old audio can never come round again.
+//
+// There is no copying task and so no per-block deadline. The only rule left is
+// the physical one: a packet must land before the DMA reaches its slot.
+//
+// Position comes from the TX interrupt: each "descriptor finished" event says
+// where the DMA is, and the time since it (esp_timer) interpolates between
+// events. That is what the media clock compares against PTP.
 
 #ifndef JITTERBUF_H
 #define JITTERBUF_H
@@ -19,44 +27,60 @@
 
 typedef struct {
     uint64_t rx_head;          // highest (timestamp + fpp) written, absolute
-    uint64_t playout_idx;      // next frame the reader will hand to the DAC
+    uint64_t playout_idx;      // absolute sample at the DAC now (estimate)
     uint32_t pkt_written;
-    uint32_t pkt_late;         // arrived after playout had passed -- dropped
+    uint32_t pkt_late;         // arrived after the DMA had passed -- dropped
+    uint32_t frames_part_late; // frames of an accepted packet that were already past
     uint32_t pkt_future;       // timestamp beyond the guard -- dropped
     uint32_t pkt_malformed;
-    uint32_t frames_underrun;  // read with nothing written -> silence emitted
-    uint32_t playout_steps;    // servo gave up and stepped the pointer
+    uint32_t frames_underrun;  // played with nothing written (silence)
+    uint32_t playout_steps;    // servo gave up and stepped the mapping
     int32_t  level_frames;     // rx_head - playout_idx, last observed
+    uint32_t isr_gaps;         // TX interrupts that skipped a descriptor
 } jb_stats_t;
 
 void jb_init(void);
 
-// Reset the ring and place the playout pointer. Called on (re)anchor only.
+// Called by audio_out before the channel starts: the DMA ring is `nbufs`
+// buffers of `frames_per_buf` frames. The buffer addresses themselves are
+// learned from the interrupt during the first lap (jb_isr_sent).
+void jb_attach_dma(uint32_t nbufs, uint32_t frames_per_buf);
+
+// From the I2S TX interrupt, for every finished descriptor. IRAM.
+void jb_isr_sent(void *buf);
+
+// True once the first lap has mapped every buffer: writes are dropped before.
+bool jb_ready(void);
+
+// Map the timeline so that `playout_idx` is at the DAC now, and clear the
+// ring. Called on (re)anchor only.
 void jb_reset(uint64_t playout_idx);
 
-// Write one packet's worth of audio.
-//
-//   first_idx   absolute sample index of the OLDEST frame in the packet
-//   nframes     frames in the packet (fpp)
-//   nslots      channels interleaved per frame on the wire
-//   slot_to_ch  slot -> local channel, or -1 to discard that slot
-//   data        nframes * nslots big-endian samples of `bps` bytes each
-//   bps         2, 3 or 4 (AAF INT_16BIT / INT_24BIT / INT_32BIT)
-//
-// Returns true if the packet landed, false if it was dropped (late/future).
-bool jb_write(uint64_t first_idx, uint32_t nframes, uint32_t nslots,
-              const int8_t *slot_to_ch, const uint8_t *data, uint32_t bps);
+// AAF / AM824 samples straight from the Ethernet DMA buffer; see jitterbuf.c.
+bool jb_write_aaf_words(uint64_t first_idx, uint32_t nframes, uint32_t nch_wire,
+                        uint32_t ch0, uint32_t nch_use, const volatile uint32_t *wd,
+                        uint32_t *peaks, bool am824);
 
-// Hand `nframes` interleaved AP_NCH frames to the caller and advance the
-// playout pointer. Frames nobody wrote come out as silence and are counted.
-// The region read is zeroed, so a packet that arrives late cannot be heard
-// a ring-length later.
-void jb_read(int32_t *dst, uint32_t nframes);
+// The DMA's read head as an absolute index (frames before it are not heard).
+int64_t jb_play_peek(void);
 
-uint64_t jb_playout_idx(void);
+uint64_t jb_playout_idx(void);           // absolute sample at the DAC now
 uint64_t jb_rx_head(void);
 void     jb_step_playout(int64_t delta_frames);
 
+// Peak |sample| per channel of the buffer the DMA is playing now.
+void jb_peek_peaks(uint32_t peaks[AP_NCH]);
+
 void jb_get_stats(jb_stats_t *out);
+
+// Output gain, -60..+4 dB, saturating; stored in NVS (telemetry "G<dB>",
+// web page). Mute is not stored.
+#define JB_GAIN_MIN_DB (-60)
+#define JB_GAIN_MAX_DB 4
+void jb_set_gain_db(int db);
+int  jb_get_gain_db(void);
+void jb_set_mute(bool on);
+bool jb_get_mute(void);
+uint32_t jb_take_isr_max_us(void);       // longest TX interrupt since last call
 
 #endif // JITTERBUF_H

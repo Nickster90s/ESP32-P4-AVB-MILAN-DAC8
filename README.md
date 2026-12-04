@@ -1,164 +1,130 @@
-# AVB / Milan → 8-channel DAC on an ESP32-P4
+# AVB DAC8 — AVB/Milan listener → 8-channel DAC on an ESP32-P4
 
-An AVB **listener** for the Waveshare ESP32-P4-ETH, playing out to the PCM1690
-breakout (`../../stm32/pcm1690/pcm1690-breakout`) over one-wire I2S TDM. It is
-meant to show up in Hive as a Milan entity with one 8-channel AAF input and one
-CRF media-clock input, sync to gPTP, and present the audio at the talker's
-presentation time.
+A Waveshare ESP32-P4-ETH with a PCM1690 8-channel DAC that is an **AVB/Milan
+listener**: one 8-channel AAF (or AM824) stream input and a CRF media-clock
+input, gPTP-synchronised, presenting every sample at the talker's
+presentation time. 48 or 96 kHz, chosen from the controller.
 
-**Board:** Waveshare ESP32-P4-ETH (ESP32-P4, IP101 PHY, 100 Mbit/s)
-**DAC:** PCM1690 breakout, same wiring as `../esp32p4-aoip-rx`
-**Rate:** 48 kHz only (the APLL ceiling; see the AoIP README, "Why 48 kHz")
-**Toolchain:** ESP-IDF v5.5
+The same board runs the AoIP DAC8 firmware (`../esp32p4-aoip-rx`); the two
+accept each other's signed image over the web page, so one DAC8 can switch
+between AoIP and AVB without USB.
 
-## Status: builds, NOT yet run on hardware
+Bench and research use. Not affiliated with Avnu, Audinate or any maker of
+the gear named here.
 
-What exists is a complete first version: gPTP, MSRP/MVRP, AVDECC with Milan
-binding, AAF reception into the jitter buffer, and a media clock that follows
-the talker. It compiles without warnings. **None of it has touched an AVB
-network yet.** Expect the bench to find things; the checklist below is the
-order to look.
+## Status (2026-12-04)
+
+Running on the bench DAC8 (ESP32-P4 v3.2 board, 96 kHz), listening to the
+AVB16 USB bridge (`../esp32p4-avb-usb16`) through an AVB bridge, controlled
+from Hive. Audio confirmed by ear.
+
+Measured over 20 s with the talker at a 2 ms presentation offset and our
+clock source on the Media Clock Input (AVB16's CRF):
+
+| | |
+|---|---|
+| packets | 8 008/s, 8 ch × 12 frames, 0 sequence errors |
+| late / early / partly late | 0 / 0 / 0 |
+| arrival before presentation | 1.71–1.86 ms |
+| timeline | −3.80 ppm against gPTP = the talker's −3.80 ppm, locked |
+| DAC phase error | 1 frame, 0 steps |
+| gPTP | locked in ~20 s, offset ±40 ns, link delay 446–461 ns |
+| internal heap free | ~250 KB |
+
+Two settings matter (see [Talker settings](#talker-settings)): a 0.5 ms
+presentation offset at the talker and a clock source that did not match the
+talker's media clock produced thousands of skipped frames and a slip every
+~4 s before they were changed.
 
 ## Where the code came from
 
 | part | origin |
 |---|---|
-| I2S TDM8, SCKI = BCK, PCM1690 control, APLL trim, jitter ring, servo core | `../esp32p4-aoip-rx`, verified there by ear. Unchanged except the ring now takes 16/24/32-bit AAF samples |
-| gPTP message handling | `avb-aes3/firmware/gptp.c` (FPGA), rewritten on the P4's EMAC timestamps and the AoIP board's proven `ptp_servo` |
-| MSRP / MVRP | `avb-aes3/firmware/srp.c`, keeping every interop fix; extended to two listener declarations |
-| AVDECC descriptors, AECP, MVU | `avb-aes3/firmware/avdecc.c`, reorganised for a listener-only model; two wire bugs fixed (see below) |
-| Milan binding / probing, AAF timeline, talker-rate feed-forward | new |
+| I2S TDM8, SCKI = BCK, PCM1690 control, APLL trim, the DMA playing the ring, output gain, web page, signed update, partition table | AoIP DAC8 `../esp32p4-aoip-rx` v1.1.1 |
+| gPTP, ptp_servo, MSRP/MVRP, AVDECC (Milan 1.2 items), AAF/AM824 receive from the EMAC DMA, CRF, the media timeline and its clock-source servo, Ethernet driver patches | AVB16 `../esp32p4-avb-usb16`, listener side |
+| AAF into the DMA ring, the DAC phase loop on the timeline, listener-only entity model | new |
 
-### Bugs found in the FPGA code while porting (fixed here, still present there)
+The September version of this tree (built, never run on AVB) is the first
+commit.
 
-- **GET_NAME** was handled as command `0x0019`, which is GET_CONTROL. GET_NAME
-  is `0x0011`.
-- **STREAM_INPUT/OUTPUT descriptor:** `avb_interface_index` and `buffer_length`
-  were written at offsets 104/106, inside the backup-talker fields. They belong
-  at 126/128.
-- **SRP** declared only the most recently bound listener stream, so binding CRF
-  withdrew the AAF reservation (and the reverse).
-
-## Architecture
+## How it works
 
 ```
- EMAC receive task, core 0 (prio 22)        AVB control task, core 1
- ---------------------------------          ------------------------
- 0x88F7 gPTP  -> queue -> gptp task (core 0) AVDECC: ADP, AECP, ACMP
- 0x22F0 AAF   -> jitter buffer, timeline      MSRP / MVRP
- 0x22F0 CRF   -> rate / lock                  binding -> avtp_rx + SRP + MAC filter
- ADP/AECP/ACMP, MSRP, MVRP -> queue ------->
- IP / ARP     -> lwIP (telemetry only)
-
- audio task, core 0 (prio 23): jitter buffer -> I2S TDM8 (blocking write = pacing)
-                               mclk_tick: phase against the timeline -> APLL trim
+        core 0                                       core 1
+ EMAC ─ emac_rx (24, pinned) ─ zero-copy peek:      timeline (22): every 1 ms, move the
+        AAF / AM824 words → the I2S DMA buffers       timeline anchor to now (media_clock.c)
+        at round(presentation time on the timeline)  audio (8): 10 Hz, APLL = crystal error
+        other L2 → gptp (20) / avb queue               + timeline rate + PI on (now − DAC pos)
+        IP / ARP → net_in (19) → lwIP                avb (6): AVDECC, MSRP/MVRP
+                                                     web, console, mDNS
+ I2S DMA plays the ring by itself → PCM1690 (TDM8, high-speed I2S mode)
 ```
 
-- **AVB is layer 2.** No IP address is needed for audio; lwIP stays up only for
-  the telemetry port.
-- **The data path never leaves core 0.** AAF goes from the receive hook
-  straight into the ring, with no queue, lwIP or allocation.
-- **Listener only.** There is no talker, so the P4's lack of credit-based
-  shaping does not matter.
+- **The timeline** (`media_clock.c`): sample index = f(gPTP time). Clock
+  source Internal = gPTP × fs exactly; Media Clock Input (CRF) or Input 1-8 =
+  the timeline's rate follows that talker's media clock (feed-forward from its
+  timestamps over 2 s, plus a P term on the phase).
+- **Receive** (`avtp_rx.c`, `jitterbuf.c`): each AAF packet is written straight
+  into the I2S DMA buffer slots where its samples will be played, from the
+  Ethernet DMA buffer's non-cached view, each word read once, then written
+  back from the cache. The DMA's `auto_clear` zeroes what it has played.
+- **The DAC clock** (`media_clock.c mclk_tick`, `mclk_hw.c`): the APLL runs at
+  feed-forward (the crystal's error against gPTP, plus the timeline's rate) and
+  a slewed PI term on the difference between the timeline's "now" and the
+  sample the DAC is playing. The result: the DAC converts each sample at its
+  presentation time.
 
-### The media clock
+## Talker settings
 
-The AoIP receiver's loop, with two changes:
+- **Presentation offset (max transit time) at least ~1 ms; 2 ms (the Milan
+  class A default) is what was measured clean.** The DMA reads ~0.17 ms ahead
+  of the DAC (`AP_DMA_AHEAD_FRAMES`); a frame that arrives after that is
+  skipped (`part_late_frames`). At AVB16's stored 0.5 ms the packets arrived
+  0.23–0.36 ms before presentation, sometimes after it.
+- **Clock source = the talker's media clock** when it is not gPTP-derived.
+  AVB16 following the Auvitran runs at −3.8 ppm; with our clock source on
+  Internal one frame slipped every ~4 s (`resyncs`).
 
-1. **Timeline.** With an AAF stream bound, the target for the sample leaving the
-   DAC is the talker's presentation time; without one it is gPTP itself. A
-   stream's first index is `PT × fs`, which puts it in the gPTP index space, so
-   a stream starting does not re-anchor. After the first packet the index
-   follows the frame count (sequence gaps included), not `PT × fs`. That way a
-   talker whose clock is not derived from gPTP causes no clicks.
-2. **Feed-forward** = gPTP servo integral (this board's crystal) **plus** the
-   talker's media-clock rate, measured from its own presentation times over 2 s
-   windows. The PI phase loop is **armed by default** and only removes the
-   remaining phase.
+## Web page
 
-### Milan binding
+`http://169.254.127.2/` on the bench (link-local, as before under AoIP), also
+`http://n-series-avb-dac8-XXXXXX.local/`. Status (gPTP, input, talker, clock
+source, DAC phase), output volume (−60..+4 dB, kept) and mute, firmware
+update. `/api/status` is the JSON the page reads and what the bench reads.
 
-`CONNECT_RX` (BIND_RX) is answered immediately. The binding is stored in NVS and
-survives a reboot. The listener then probes the talker itself (`CONNECT_TX` as
-PROBE_TX) to learn the stream ID and destination MAC:
+**Switching between AoIP and AVB:** upload the other firmware's `.fw` on the
+page. Both accept `aoip-rx-8ch` and `avb-rx-8ch` images signed with the
+DAC8 key. "Go back" boots the other app slot, whatever is in it.
 
-- when the talker appears on ADP;
-- again when the talker's `available_index` goes backwards (it rebooted);
-- every 4 s while the talker is present but not answering;
-- every 10 s, with an ADP DISCOVER, while the talker has not been seen.
+**Trial:** a new image confirms itself only after 60 s AND a request to
+`/api/status` after that: if the page cannot be reached, a power cycle boots
+the previous firmware again.
 
-GET_STREAM_INFO reports the Milan extension with the probing status.
+NVS is shared with the AoIP firmware where the meaning is the same (`rate`,
+output gain `out`); AVB keeps its own (`avdecc`, extra latency `avb_lat` —
+not `latency`, which is device latency under AoIP).
 
-## Bench bring-up checklist (in this order)
-
-1. **Link and gPTP.** `s` on the console, or `tools/stats.py <ip>`.
-   `ptp_rx_pdelay_req` should count up: the bridge measures us. `ptp_rx_sync`
-   should count up: the bridge considers us asCapable.
-   - Pdelay requests arrive but no Sync: the bridge probably measures our link
-     delay above 800 ns. Our `ptp_path_delay_ns` shows our own view of it. Set
-     the IP101's timestamp latency with `y <rx_ns> <tx_ns>` until the bridge
-     accepts us, then put the values in `AP_TS_RX/TX_LATENCY_NS`.
-   - No Pdelay requests at all: check the MAC filter
-     (`01:80:C2:00:00:0E` is logged at boot).
-2. **Lock.** `ptp_locked=1`, `ptp_offset_ns` within about ±100 ns (gPTP has
-   correctionField; the AoIP board saw ±0.5 µs with PTPv1).
-3. **Hive discovery.** Entity "P4-DAC8" appears; the descriptor tree loads with
-   no AEM errors. Check the Milan compliance flags Hive reports.
-4. **Bind.** Patch a talker to "Audio Input". The console should show
-   `probing completed`, a stream ID, and `msrp talker registered`.
-   `aaf_packets` should then count up about 8000/s.
-   - Stream known but no packets: MSRP/MVRP. Check `srp_talker_failed` and the
-     failure code logged by `srp`.
-5. **Audio.** `peak_in_dbfs` shows signal and `jb_underrun_frames` stays flat.
-   `aaf_transit_us` (how early packets arrive) must stay above ~1000 µs, which
-   is the DMA depth.
-6. **Clock.** With the stream playing: `mclk_locked=1`, `mclk_error_ns` within
-   a few µs, and `mclk_ppb_talker` about 0 for a gPTP-locked talker.
-7. **Alignment.** Scope our analog output against another Milan listener on
-   the same talker. Put the constant difference into `AP_DAC_DELAY_NS` (it
-   covers the PCM1690 filter delay and any I2S/DMA offset).
-
-## Known gaps / not done
-
-- **Unmeasured constants:** IP101 timestamp latency, DAC output delay, and the
-  media-clock PI gains (`app_config.h`, all marked).
-- **Channel mapping:** no AUDIO_CLUSTER / AUDIO_MAP descriptors, so stream
-  channel n plays on output n. The FPGA endpoint shipped the same way and Hive
-  accepted it. Per-channel routing in Hive needs dynamic mappings.
-- **CRF** is received, rate-measured and counted for lock and counters, but it
-  does not yet drive the DAC clock on its own. With an AAF stream from a talker
-  on the same CRF, the AAF timeline already follows that clock.
-- **Milan items not implemented:** IDENTIFY control, LOCK_ENTITY ownership and
-  timeout, GET_DYNAMIC_INFO, SYSTEM_UNIQUE_ID, and redundancy. Hive's
-  compliance report will list what else it wants.
-- **100 Mbit/s only.** Check the Milan spec's link-speed requirement before
-  calling this "Milan"; interoperating with Hive and Milan gear does not depend
-  on it.
-
-## Build, flash, watch
+## Build, release
 
 ```bash
-. ~/esp/esp-idf/export.sh
-idf.py build
-idf.py -p /dev/ttyACM0 flash
-tools/stats.py <ip>            # needs an IP (DHCP or link-local) for telemetry only
+. ~/esp/esp-idf-v5.5.6/export.sh
+idf.py build                                         # v1.x chips
+idf.py -B build-p4v3 -D SDKCONFIG=sdkconfig.p4v3 \
+       -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4v3" build   # v3.x chips
+echo 0.1.2 > version.txt && tools/release.sh "notes"  # both, signed: dist/avbdac8[v3]/
 ```
 
-Opening the serial port can reset this board (CH343 DTR/RTS), same as the AoIP
-build. Console: `s` status, `a` phase loop, `o` output offset, `y` timestamp
-latency, `n` name, `u` forget bindings, `m` mute, `b` reboot.
+`tools/release.sh` needs `.secrets/fw-sign-key.pem` (the DAC8 key, not in
+git) and optionally `.secrets/update-url`. Update-server products:
+`avbdac8`, `avbdac8v3`.
 
-## Files
+## Known gaps
 
-| file | role |
-|---|---|
-| `app_config.h` | pins and tunables; unmeasured values are marked |
-| `eth_ts.[ch]` | EMAC bring-up, raw L2 in/out with hardware timestamps, MAC filter |
-| `avb.[ch]` | L2 dispatcher, AVB control task, stream bind/unbind glue |
-| `gptp.[ch]`, `ptp_servo.[ch]` | 802.1AS slave (Pdelay requester + responder), servo |
-| `srp.[ch]` | MSRP Domain + Listener, MVRP, TalkerAdvertise registrar |
-| `avdecc.[ch]` | ADP, AECP/AEM + Milan MVU, ACMP with Milan binding / probing, NVS |
-| `avtp_rx.[ch]` | AAF → jitter buffer, presentation-time timeline, talker rate; CRF |
-| `media_clock.[ch]`, `mclk_hw.[ch]` | playout phase against the timeline, APLL trim |
-| `jitterbuf.[ch]`, `audio_out.[ch]`, `pcm1690.[ch]`, `rate.[ch]` | from the AoIP build |
-| `telem.[ch]`, `console.[ch]`, `tools/stats.py` | telemetry (UDP 7779 key=value) and console |
+- The v1.x image is built but has not run on a v1 board.
+- The PCM1690's own delay (~20 samples of digital filter) is not compensated
+  (`AP_DAC_DELAY_FRAMES` = 0): the I2S pins, not the analog output, sit on the
+  presentation time. Unmeasured against another Milan listener.
+- `AP_DMA_AHEAD_FRAMES` (16) is the DAC8's estimate, not measured; it sets
+  the smallest talker offset that works.
+- Not yet: soaks of hours, 48 kHz on AVB, other talkers (Auvitran, MOTU
+  AM824), Hive's full Milan report for this entity.

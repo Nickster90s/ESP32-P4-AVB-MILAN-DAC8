@@ -14,8 +14,11 @@
 
 static const char *TAG = "avb";
 
+#define AVTP_SUBTYPE_MAAP 0xFE
+
 // Whole control frames, VLAN tag removed. MSRP PDUs from a bridge with many
-// streams can approach a full frame, so the item is sized for one.
+// streams can approach a full frame, so the item is sized for one (the queue
+// lands in PSRAM: control plane only).
 typedef struct {
     uint16_t len;
     uint8_t  frame[1518];
@@ -27,7 +30,7 @@ static uint8_t        s_dmac[AVDECC_N_INPUTS][6];
 static bool           s_dmac_set[AVDECC_N_INPUTS];
 
 // ---------------------------------------------------------------------------
-// L2 dispatcher -- EMAC receive task, every frame
+// L2 dispatcher -- EMAC receive task, every non-IP frame the peek did not take
 // ---------------------------------------------------------------------------
 
 static void to_control(const uint8_t *frame, uint32_t hdr, uint32_t len, uint16_t et)
@@ -48,7 +51,6 @@ static bool l2_dispatch(const uint8_t *f, uint32_t len, const eth_ts_time_t *ts)
     uint32_t hdr = 14;
     uint16_t et = rd16(f + 12);
     if (et == ETHERTYPE_VLAN) {
-        // Class A streams arrive tagged (VID 2, PCP 3).
         if (len < 18) return false;
         et = rd16(f + 16);
         hdr = 18;
@@ -66,8 +68,10 @@ static bool l2_dispatch(const uint8_t *f, uint32_t len, const eth_ts_time_t *ts)
         const uint8_t *pdu = f + hdr;
         switch (pdu[0]) {
         case AVTP_SUBTYPE_AAF:
-            s_rx.aaf++;
-            avtp_rx_aaf(pdu, len - hdr, ts);
+            // Normally taken by the zero-copy peek; this is a frame the
+            // driver delivered the slow way. The buffer is word aligned.
+            s_rx.aaf_copied++;
+            avtp_rx_aaf_peek((const volatile uint32_t *)f, len, hdr);
             break;
         case AVTP_SUBTYPE_CRF:
             s_rx.crf++;
@@ -78,6 +82,9 @@ static bool l2_dispatch(const uint8_t *f, uint32_t len, const eth_ts_time_t *ts)
         case AVTP_SUBTYPE_ACMP:
             s_rx.control++;
             to_control(f, hdr, len, et);
+            break;
+        case AVTP_SUBTYPE_MAAP:                  // a listener has no addresses to defend
+            s_rx.maap++;
             break;
         default:
             s_rx.other_avtp++;
@@ -93,7 +100,7 @@ static bool l2_dispatch(const uint8_t *f, uint32_t len, const eth_ts_time_t *ts)
         return true;
 
     default:
-        return false;                           // IP, ARP: lwIP's
+        return false;                           // to lwIP
     }
 }
 
@@ -101,17 +108,20 @@ static bool l2_dispatch(const uint8_t *f, uint32_t len, const eth_ts_time_t *ts)
 // Binding: AVDECC decided which stream an input plays
 // ---------------------------------------------------------------------------
 
+static bool dmac_used_by_other(int input, const uint8_t *dmac)
+{
+    for (int i = 0; i < AVDECC_N_INPUTS; i++)
+        if (i != input && s_dmac_set[i] && memcmp(s_dmac[i], dmac, 6) == 0) return true;
+    return false;
+}
+
 static void on_bind(int input, const uint8_t *sid, const uint8_t *dmac)
 {
-    if (input == AVDECC_INPUT_AAF) avtp_rx_bind_aaf(sid);
-    else avtp_rx_bind_crf(sid);
+    avtp_rx_bind(input, sid);
     srp_listener_set(input, sid);
-
     // The stream's multicast address into the EMAC's perfect filter. The
     // bridge forwards it to us only once our Listener declaration lands.
-    int other = input ^ 1;
-    if (!(s_dmac_set[other] && memcmp(s_dmac[other], dmac, 6) == 0))
-        eth_ts_mac_filter_add(dmac);
+    if (!dmac_used_by_other(input, dmac)) eth_ts_mac_filter_add(dmac);
     memcpy(s_dmac[input], dmac, 6);
     s_dmac_set[input] = true;
 }
@@ -119,25 +129,30 @@ static void on_bind(int input, const uint8_t *sid, const uint8_t *dmac)
 static void on_unbind(int input, const uint8_t *sid, const uint8_t *dmac)
 {
     (void)sid; (void)dmac;
-    if (input == AVDECC_INPUT_AAF) avtp_rx_unbind_aaf();
-    else avtp_rx_unbind_crf();
+    avtp_rx_unbind(input);
     srp_listener_set(input, NULL);
     if (s_dmac_set[input]) {
-        int other = input ^ 1;
-        if (!(s_dmac_set[other] && memcmp(s_dmac[other], s_dmac[input], 6) == 0))
-            eth_ts_mac_filter_del(s_dmac[input]);
+        if (!dmac_used_by_other(input, s_dmac[input])) eth_ts_mac_filter_del(s_dmac[input]);
         s_dmac_set[input] = false;
     }
 }
 
-static void on_talker_advertise(const uint8_t *sid, const uint8_t *dmac)
-{
-    avdecc_talker_advertised(sid, dmac);
-}
+static void on_talker_advertise(const uint8_t *sid, const uint8_t *dmac) { avdecc_talker_advertised(sid, dmac); }
+static void on_listener(int slot, uint8_t decl) { avdecc_listener_changed(slot, decl); }
 
 // ---------------------------------------------------------------------------
 // AVB control task -- core 1
 // ---------------------------------------------------------------------------
+
+static void handle(const ctl_item_t *it)
+{
+    const uint16_t et = rd16(it->frame + 12);
+    if (et == ETHERTYPE_AVTP) {
+        avdecc_rx(it->frame, it->len);
+    } else {
+        srp_rx(it->frame, it->len);
+    }
+}
 
 static void avb_task(void *arg)
 {
@@ -145,15 +160,9 @@ static void avb_task(void *arg)
     static ctl_item_t it;
     for (;;) {
         if (xQueueReceive(s_ctl_q, &it, pdMS_TO_TICKS(10)) == pdTRUE) {
-            uint16_t et = rd16(it.frame + 12);
-            if (et == ETHERTYPE_AVTP) avdecc_rx(it.frame, it.len);
-            else srp_rx(it.frame, it.len);
+            handle(&it);
             // Drain what else is queued before the timers run.
-            while (xQueueReceive(s_ctl_q, &it, 0) == pdTRUE) {
-                et = rd16(it.frame + 12);
-                if (et == ETHERTYPE_AVTP) avdecc_rx(it.frame, it.len);
-                else srp_rx(it.frame, it.len);
-            }
+            while (xQueueReceive(s_ctl_q, &it, 0) == pdTRUE) handle(&it);
         }
         srp_poll();
         avdecc_poll();
@@ -164,10 +173,10 @@ esp_err_t avb_start(void)
 {
     const uint8_t *mac = eth_ts_mac();
     avtp_rx_init();
-    srp_init(mac, on_talker_advertise);
+    srp_init(mac, on_talker_advertise, on_listener);
     ESP_ERROR_CHECK(avdecc_init(mac, on_bind, on_unbind));
 
-    // 3 of the EMAC's 8 perfect filters; each bound stream takes one more.
+    // 3 of the EMAC's 8 perfect filters; each received stream takes one more.
     eth_ts_mac_filter_add(MAC_NEAREST_BRIDGE);   // gPTP, MSRP
     eth_ts_mac_filter_add(MAC_MVRP);
     eth_ts_mac_filter_add(MAC_AVDECC);
@@ -175,6 +184,7 @@ esp_err_t avb_start(void)
     s_ctl_q = xQueueCreate(16, sizeof(ctl_item_t));
     if (!s_ctl_q) return ESP_ERR_NO_MEM;
     eth_ts_register_l2_cb(l2_dispatch);
+    eth_ts_register_aaf_cb(avtp_rx_aaf_peek);
 
     BaseType_t ok = xTaskCreatePinnedToCore(avb_task, "avb", 6144, NULL,
                                             AP_PRIO_AVB, NULL, AP_CORE_CONTROL);

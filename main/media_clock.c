@@ -3,111 +3,308 @@
 #include "mclk_hw.h"
 #include "jitterbuf.h"
 #include "gptp.h"
-#include "avtp_rx.h"
 #include "eth_ts.h"
 #include "app_config.h"
-#include "telem.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_attr.h"
+#include "freertos/FreeRTOS.h"
+#include "nvs.h"
+#include "freertos/task.h"
 
 static const char *TAG = "mclk";
 
 mclk_state_t g_mclk;
 
-static int32_t  s_offset_us;
-static uint32_t s_block_count;
-static uint32_t s_blocks_per_update;
-static uint32_t s_last_ptp_steps;
-static uint8_t  s_lock_streak;
+static uint32_t s_latency_us = AP_LATENCY_US_DEFAULT;   // effective
+static uint32_t s_cfg_us     = AP_LATENCY_US_DEFAULT;   // configured
+static uint32_t s_floor_us;
 
-// A timeline point is usable if a packet arrived this recently. Longer than a
-// few class A intervals so one lost burst does not flip the source.
-#define TIMELINE_MAX_AGE_MS   200
-#define LOCK_BAND_NS          (2 * 1000000000LL / 48000)     // 2 samples
-#define LOCK_STREAK           20                              // 2 s at 10 Hz
+#define LAT_NVS_NS   "avb_lat"      // NOT "latency": the AoIP firmware's, another meaning
+#define LAT_NVS_KEY  "us"
+
+static uint32_t s_force_us;                            // bench override, 0 = off
+
+static uint32_t effective_us(void)
+{
+    if (s_force_us) {
+        uint32_t f = s_force_us;
+        if (f < rate_get()->latency_min_us) f = rate_get()->latency_min_us;
+        return f;
+    }
+    uint32_t us = s_cfg_us > s_floor_us ? s_cfg_us : s_floor_us;
+    if (us < rate_get()->latency_min_us) us = rate_get()->latency_min_us;
+    if (us > AP_LATENCY_US_MAX) us = AP_LATENCY_US_MAX;
+    return us;
+}
+static uint32_t s_last_ptp_steps;
+
+// ---------------------------------------------------------------------------
+// THE TIMELINE: sample index as a function of gPTP time.
+//
+//   idx(ns) = idx_a + frac_a + (ns - ns_a) x step         step = fs (1 + ppb) / 1e9
+//
+// Everything is placed on it: the receive ring (AAF presentation times), the
+// transmit ring and our own timestamps, the USB hooks (through the fast
+// clock). With the Internal clock source ppb = 0 and it is gPTP x fs exactly
+// -- the USB16 design. With an input stream as the clock source a servo moves
+// ppb so that the talker's samples land on our integer indices: our media
+// clock then IS the talker's, and so is the USB host's (feedback endpoint).
+//
+// Fixed point: step in samples per ns, Q44 (6e-10 relative resolution);
+// the anchor (ns_a, idx_a, frac_a Q32) is moved to "now" every 250 us by the
+// audio task, so every evaluation is within a few ms of it and nothing
+// overflows. A spinlock guards it: it is read on both cores and in ISRs.
+// ---------------------------------------------------------------------------
+static portMUX_TYPE s_tl_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t  s_tl_ns;
+static uint64_t s_tl_idx;
+static uint32_t s_tl_frac;
+static int64_t  s_tl_step;          // Q44
+static int32_t  s_tl_ppb;
+static bool     s_tl_valid;
+
+static int64_t step_q44(int32_t ppb)
+{
+    const double st = (double)rate_hz() * (1.0 + (double)ppb * 1e-9) / 1e9 * 17592186044416.0;
+    return (int64_t)(st + 0.5);
+}
+
+// gPTP x fs exactly, as idx + Q32 fraction.
+static void identity(int64_t ns, uint64_t *idx, uint32_t *frac)
+{
+    const uint64_t fs = rate_hz();
+    const uint64_t s = (uint64_t)ns / 1000000000ULL, r = (uint64_t)ns % 1000000000ULL;
+    *idx = s * fs + r * fs / 1000000000ULL;
+    const uint64_t rem = (r * fs) % 1000000000ULL;
+    *frac = (uint32_t)((rem << 32) / 1000000000ULL);
+}
+
+static inline void IRAM_ATTR tl_eval_locked(int64_t ns, uint64_t *idx, uint32_t *frac)
+{
+    const int64_t d = ns - s_tl_ns;
+    const int64_t q32 = (int64_t)s_tl_frac + ((d * s_tl_step) >> 12);
+    *idx = s_tl_idx + (uint64_t)(q32 >> 32);
+    *frac = (uint32_t)q32;
+}
+
+bool IRAM_ATTR mclk_idx_of_ns(int64_t ns, uint64_t *idx, uint32_t *frac)
+{
+    portENTER_CRITICAL_SAFE(&s_tl_mux);
+    const bool ok = s_tl_valid;
+    if (ok) tl_eval_locked(ns, idx, frac);
+    portEXIT_CRITICAL_SAFE(&s_tl_mux);
+    return ok;
+}
+
+bool IRAM_ATTR mclk_ns_of_idx(uint64_t idx, int64_t *ns)
+{
+    portENTER_CRITICAL_SAFE(&s_tl_mux);
+    const bool ok = s_tl_valid;
+    if (ok) {
+        const int64_t dq32 = ((int64_t)(idx - s_tl_idx) << 32) - (int64_t)s_tl_frac;
+        // (dq32 << 12) / step, rounded; |idx - idx_a| is a few thousand at most.
+        const int64_t num = dq32 * 4096;
+        *ns = s_tl_ns + (num >= 0 ? (num + s_tl_step / 2) / s_tl_step : (num - s_tl_step / 2) / s_tl_step);
+    }
+    portEXIT_CRITICAL_SAFE(&s_tl_mux);
+    return ok;
+}
+
+// Move the anchor to `ns` (and apply a new rate from there on).
+static void tl_advance(int64_t ns, int32_t ppb)
+{
+    const int64_t st = ppb != s_tl_ppb ? step_q44(ppb) : 0;   // soft double: outside the lock
+    portENTER_CRITICAL_SAFE(&s_tl_mux);
+    if (s_tl_valid) {
+        uint64_t idx; uint32_t frac;
+        tl_eval_locked(ns, &idx, &frac);
+        s_tl_ns = ns; s_tl_idx = idx; s_tl_frac = frac;
+        if (st) { s_tl_ppb = ppb; s_tl_step = st; }
+    }
+    portEXIT_CRITICAL_SAFE(&s_tl_mux);
+}
+
+static void tl_reset(int64_t ns)
+{
+    uint64_t idx; uint32_t frac;
+    identity(ns, &idx, &frac);
+    const int64_t st = step_q44(0);
+    portENTER_CRITICAL_SAFE(&s_tl_mux);
+    s_tl_ns = ns; s_tl_idx = idx; s_tl_frac = frac;
+    s_tl_ppb = 0; s_tl_step = st;
+    s_tl_valid = true;
+    portEXIT_CRITICAL_SAFE(&s_tl_mux);
+}
+
+int32_t mclk_timeline_ppb(void) { return s_tl_ppb; }
+
+// ---------------------------------------------------------------------------
+// Following a stream (clock source = an input stream)
+// ---------------------------------------------------------------------------
+static volatile int s_source;                 // MCLK_SRC_*
+static portMUX_TYPE s_ref_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t  s_ref_err_q8_sum;             // phase error (our idx - talker idx), frames << 8
+static uint32_t s_ref_err_n;
+static int32_t  s_ref_ppb;                    // the reference's measured rate against gPTP
+static bool     s_ref_ppb_valid;
+static uint32_t s_ref_ms;
+
+void mclk_set_source(int src)
+{
+    if (src == s_source) return;
+    s_source = src;
+    portENTER_CRITICAL(&s_ref_mux);
+    s_ref_err_q8_sum = 0; s_ref_err_n = 0; s_ref_ppb_valid = false;
+    portEXIT_CRITICAL(&s_ref_mux);
+    ESP_LOGI(TAG, "clock source -> %s", src == MCLK_SRC_INTERNAL ? "internal (gPTP)" :
+             src == MCLK_SRC_CRF ? "CRF input" : "AAF input 1-8");
+}
+int mclk_get_source(void) { return s_source; }
+
+void IRAM_ATTR mclk_ref_phase(int src, int32_t err_q8)
+{
+    if (src != s_source) return;
+    portENTER_CRITICAL_SAFE(&s_ref_mux);
+    s_ref_err_q8_sum += err_q8;
+    s_ref_err_n++;
+    portEXIT_CRITICAL_SAFE(&s_ref_mux);
+}
+
+void mclk_ref_rate(int src, int32_t ppb)
+{
+    if (src != s_source) return;
+    portENTER_CRITICAL_SAFE(&s_ref_mux);
+    s_ref_ppb = ppb; s_ref_ppb_valid = true;
+    s_ref_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    portEXIT_CRITICAL_SAFE(&s_ref_mux);
+}
+
+static int32_t s_cmd_ppb;                     // what the servo wants the timeline at
+static int32_t s_err_q8_last;
+static bool    s_ref_locked;
+
+bool mclk_ref_locked(void) { return s_source == MCLK_SRC_INTERNAL ? g_gptp.locked : s_ref_locked; }
+int32_t mclk_ref_error_q8(void) { return s_err_q8_last; }
+
+// 10 Hz: feed-forward = the reference's measured rate, plus a P term on the
+// averaged phase error that pulls the talker's samples onto our integers in
+// ~5 s. Holds the last rate when the reference goes away (holdover).
+static void servo(void)
+{
+    if (s_source == MCLK_SRC_INTERNAL) { s_cmd_ppb = 0; s_ref_locked = g_gptp.locked; return; }
+    int64_t sum; uint32_t n; int32_t ff; bool ffv; uint32_t ms;
+    portENTER_CRITICAL(&s_ref_mux);
+    sum = s_ref_err_q8_sum; n = s_ref_err_n; ff = s_ref_ppb; ffv = s_ref_ppb_valid; ms = s_ref_ms;
+    s_ref_err_q8_sum = 0; s_ref_err_n = 0;
+    portEXIT_CRITICAL(&s_ref_mux);
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    if (!n || !ffv || now_ms - ms > 5000) { s_ref_locked = false; return; }   // holdover
+    const int32_t err_q8 = (int32_t)(sum / (int64_t)n);
+    s_err_q8_last = err_q8;
+    // P: err frames -> err / (fs x 5 s) relative. err_q8 / 256 frames.
+    const int64_t p = -(int64_t)err_q8 * 1000000000LL / ((int64_t)rate_hz() * 5 * 256);
+    int64_t cmd = (int64_t)ff + p;
+    if (cmd >  AP_MCLK_FF_PPB_MAX) cmd =  AP_MCLK_FF_PPB_MAX;
+    if (cmd < -AP_MCLK_FF_PPB_MAX) cmd = -AP_MCLK_FF_PPB_MAX;
+    s_cmd_ppb = (int32_t)cmd;
+    s_ref_locked = err_q8 < 2 * 256 && err_q8 > -2 * 256;
+}
+
+// ---------------------------------------------------------------------------
 
 esp_err_t mclk_init(uint32_t dma_depth_frames)
 {
     g_mclk.dma_depth_frames = dma_depth_frames;
-    g_mclk.armed = true;
-
-    uint32_t blocks_per_s = rate_hz() / rate_get()->dma_frames;
-    s_blocks_per_update = blocks_per_s / AP_MCLK_UPDATE_HZ;
-    if (s_blocks_per_update == 0) s_blocks_per_update = 1;
-
+    nvs_handle_t h; uint32_t v;
+    if (nvs_open(LAT_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u32(h, LAT_NVS_KEY, &v) == ESP_OK) s_cfg_us = v;
+        nvs_close(h);
+    }
+    s_latency_us = effective_us();
+    g_mclk.latency_frames = (uint32_t)((uint64_t)s_latency_us * rate_hz() / 1000000);
     return mclk_hw_init();
 }
 
-static inline int64_t idx_to_ns(uint64_t idx, uint32_t fs)
+bool mclk_now_samples(uint64_t *out)
 {
-    return (int64_t)(idx / fs) * 1000000000LL + (int64_t)((idx % fs) * 1000000000ULL / fs);
+    eth_ts_time_t t;
+    if (!g_gptp.have_master || !s_tl_valid) return false;
+    if (eth_ts_get_time(&t) != ESP_OK) return false;
+    uint32_t frac;
+    return mclk_idx_of_ns((int64_t)t.seconds * 1000000000LL + t.nanoseconds, out, &frac);
 }
 
-static inline uint64_t ns_to_idx(int64_t ns, uint32_t fs)
+static void apply_latency(void)
 {
-    uint64_t s = (uint64_t)ns / 1000000000ULL, r = (uint64_t)ns % 1000000000ULL;
-    return s * fs + r * fs / 1000000000ULL;
+    uint32_t us = effective_us();
+    if (us == s_latency_us) return;          // no re-anchor, no glitch
+    s_latency_us = us;
+    g_mclk.latency_frames = (uint32_t)((uint64_t)us * rate_hz() / 1000000);
+    ESP_LOGI(TAG, "latency -> %u us (%u frames; configured %u, floor %u)",
+             (unsigned)us, (unsigned)g_mclk.latency_frames,
+             (unsigned)s_cfg_us, (unsigned)s_floor_us);
+    mclk_anchor();
 }
 
-// The gPTP time at which sample `idx` must leave the I2S port, on the current
-// timeline. AP_DAC_DELAY_NS moves it earlier by the DAC's own pipeline so the
-// ANALOG output is what lands on the presentation time.
-static bool due_ns(uint64_t idx, int64_t *out)
+void mclk_set_latency_us(uint32_t us)
 {
-    uint32_t fs = rate_hz();
-    uint64_t ia; int64_t pa;
-    int64_t shift = (int64_t)s_offset_us * 1000 - AP_DAC_DELAY_NS;
-    if (avtp_rx_timeline(&ia, &pa, TIMELINE_MAX_AGE_MS)) {
-        int64_t d = (int64_t)(idx - ia);
-        *out = pa + d * 1000000000LL / (int64_t)fs + shift;
-        g_mclk.on_stream = true;
-        return true;
+    if (us > AP_LATENCY_US_MAX) us = AP_LATENCY_US_MAX;
+    if (us != s_cfg_us) {
+        s_cfg_us = us;
+        nvs_handle_t h;
+        if (nvs_open(LAT_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u32(h, LAT_NVS_KEY, us);
+            nvs_commit(h);
+            nvs_close(h);
+        }
     }
-    g_mclk.on_stream = false;
-    *out = idx_to_ns(idx, fs) + shift;
-    return true;
+    apply_latency();
 }
 
-// The sample that should be leaving the I2S port now.
-static bool target_idx(int64_t now_ns, uint64_t *out)
+void mclk_set_latency_floor_us(uint32_t us) { s_floor_us = us; apply_latency(); }
+uint32_t mclk_get_config_latency_us(void) { return s_cfg_us; }
+
+void mclk_force_latency_us(uint32_t us)
 {
-    uint32_t fs = rate_hz();
-    uint64_t ia; int64_t pa;
-    int64_t t = now_ns - ((int64_t)s_offset_us * 1000 - AP_DAC_DELAY_NS);
-    if (avtp_rx_timeline(&ia, &pa, TIMELINE_MAX_AGE_MS)) {
-        *out = ia + (uint64_t)((t - pa) * (int64_t)fs / 1000000000LL);
-        g_mclk.on_stream = true;
-        return true;
-    }
-    g_mclk.on_stream = false;
-    if (t <= 0) return false;
-    *out = ns_to_idx(t, fs);
-    return true;
+    s_force_us = us;
+    ESP_LOGW(TAG, "latency override %s %u us", us ? "ON" : "off", (unsigned)us);
+    apply_latency();
 }
+
+uint32_t mclk_get_latency_us(void) { return s_latency_us; }
 
 void mclk_anchor(void)
 {
-    if (!g_gptp.locked) return;
-    int64_t now = gptp_now_ns();
-    uint64_t tgt;
-    if (!now || !target_idx(now, &tgt)) return;
+    uint64_t now;
+    if (!jb_ready()) return;
+    if (!g_gptp.have_master) return;
+    if (!s_tl_valid) {
+        eth_ts_time_t t;
+        if (eth_ts_get_time(&t) != ESP_OK) return;
+        tl_reset((int64_t)t.seconds * 1000000000LL + t.nanoseconds);
+    }
+    if (!mclk_now_samples(&now)) return;
 
-    // The frame handed to DMA now leaves the port dma_depth frames later, so
-    // the pointer sits that much AHEAD of the sample being emitted.
-    uint64_t playout = tgt + g_mclk.dma_depth_frames;
+    // The DAC plays the sample of "now - latency" (the DMA plays the ring;
+    // dma_depth is 0, see audio_out.c).
+    uint64_t playout = now - g_mclk.latency_frames - AP_DAC_DELAY_FRAMES + g_mclk.dma_depth_frames;
     jb_reset(playout);
 
-    g_mclk.integral_ns = 0;
-    g_mclk.ppb_applied = 0;
+    g_mclk.integral = 0;
     g_mclk.anchored = true;
-    g_mclk.locked = false;
-    s_lock_streak = 0;
     g_mclk.anchors++;
     s_last_ptp_steps = g_gptp.step_count;
-    ESP_LOGI(TAG, "anchor #%u at sample %llu (%s)", (unsigned)g_mclk.anchors,
-             (unsigned long long)playout, g_mclk.on_stream ? "stream PT" : "gPTP");
-    telem_push(TELEM_T_MCLK, TELEM_F_ANCHOR, (int32_t)g_mclk.anchors, 0, 0, 0);
+    ESP_LOGI(TAG, "anchor #%u at sample %llu (latency %u frames)",
+             (unsigned)g_mclk.anchors, (unsigned long long)playout,
+             (unsigned)g_mclk.latency_frames);
 }
 
+// THE DAC'S CLOCK (the AoIP DAC8's loop, mclk_hw.c): the APLL is set to
+// feed-forward + phase term. Feed-forward = the crystal's error against gPTP
+// (the gPTP servo's rate: the APLL and the EMAC clock share the crystal) plus
+// the timeline's own rate when it follows a talker's media clock. The phase
+// term is a PI loop on (timeline now - latency) - (sample at the DAC now).
 static void apply(void)
 {
     mclk_hw_set_ppb(g_mclk.ppb_ff + g_mclk.ppb_applied);
@@ -116,122 +313,208 @@ static void apply(void)
 void mclk_arm(bool on)
 {
     g_mclk.armed = on;
-    if (!on) { g_mclk.ppb_applied = 0; g_mclk.integral_ns = 0; apply(); }
-    ESP_LOGI(TAG, "phase loop %s", on ? "ARMED" : "disarmed");
+    if (!on) { g_mclk.ppb_applied = 0; apply(); }
+    ESP_LOGI(TAG, "discipline %s", on ? "ARMED" : "disarmed");
 }
 
 bool mclk_is_armed(void) { return g_mclk.armed; }
 
-void mclk_set_offset_us(int32_t us)
-{
-    if (us < -AP_OFFSET_US_MAX) us = -AP_OFFSET_US_MAX;
-    if (us >  AP_OFFSET_US_MAX) us =  AP_OFFSET_US_MAX;
-    s_offset_us = us;
-    ESP_LOGI(TAG, "output offset -> %d us", (int)us);
-    mclk_anchor();
-}
-
-int32_t mclk_get_offset_us(void) { return s_offset_us; }
+#define MCLK_READ_MAX_US    100     // ~10 frames at 96 kHz, well inside the step band
 
 void mclk_tick(void)
 {
-    if (++s_block_count < s_blocks_per_update) return;
-    s_block_count = 0;
+    if (!g_gptp.locked) return;           // gPTP is the base of the timeline: hold the last rate
 
-    if (!g_gptp.locked) {
-        // gPTP is the timeline. Without it the error term is meaningless, so
-        // hold the last rate rather than servoing on noise.
-        return;
-    }
-
-    // Feed-forward, armed or not.
-    int32_t ff = g_gptp.rate_ppb;
-    avtp_rx_stats_t st;
-    avtp_rx_get_stats(&st);
-    bool stream = avtp_rx_aaf_active();
-    g_mclk.ppb_talker = (stream && st.aaf_ppb_valid) ? st.aaf_ppb : 0;
-    ff += g_mclk.ppb_talker;
-    if (ff >  AP_MCLK_FF_PPB_MAX) ff =  AP_MCLK_FF_PPB_MAX;
-    if (ff < -AP_MCLK_FF_PPB_MAX) ff = -AP_MCLK_FF_PPB_MAX;
-    g_mclk.ppb_ff = ff;
-    apply();
-
-    // A gPTP step moved absolute time out from under the anchor.
+    // A gPTP phase step moved absolute time out from under the anchor: start
+    // the timeline afresh (identity) and re-place the ring.
     if (g_gptp.step_count != s_last_ptp_steps) {
-        ESP_LOGW(TAG, "gPTP stepped -- re-anchoring");
+        ESP_LOGW(TAG, "gPTP stepped (%u -> %u) -- re-anchoring",
+                 (unsigned)s_last_ptp_steps, (unsigned)g_gptp.step_count);
+        portENTER_CRITICAL(&s_tl_mux); s_tl_valid = false; portEXIT_CRITICAL(&s_tl_mux);
+        g_mclk.anchored = false;
         mclk_anchor();
         return;
     }
     if (!g_mclk.anchored) { mclk_anchor(); return; }
 
-    // Sample leaving the port now, and when it was due.
-    int64_t now = gptp_now_ns();
-    uint64_t out_idx = jb_playout_idx() - g_mclk.dma_depth_frames;
-    int64_t due;
-    bool was_stream = g_mclk.on_stream;
-    if (!now || !due_ns(out_idx, &due)) return;
-    if (g_mclk.on_stream != was_stream)
-        ESP_LOGI(TAG, "timeline -> %s", g_mclk.on_stream ? "stream PT" : "gPTP");
+    // The timeline's rate (following a talker, or 0), then the DAC follows it.
+    servo();
+    g_mclk.ppb_target = s_cmd_ppb;
+    int64_t ff = (int64_t)g_gptp.rate_ppb + s_tl_ppb;
+    if (ff >  AP_MCLK_FF_PPB_MAX) ff =  AP_MCLK_FF_PPB_MAX;
+    if (ff < -AP_MCLK_FF_PPB_MAX) ff = -AP_MCLK_FF_PPB_MAX;
+    g_mclk.ppb_ff = (int32_t)ff;
+    apply();
 
-    int64_t err = now - due;                     // + = the sample is late: speed up
-    g_mclk.error_ns = (int32_t)(err > INT32_MAX ? INT32_MAX : err < INT32_MIN ? INT32_MIN : err);
-    g_mclk.error_frames = (int32_t)(err * (int64_t)rate_hz() / 1000000000LL);
+    // BOTH READINGS TOGETHER (DAC8, 2026-11-05): a preemption between them is
+    // a false error of the preemption time. A slow reading is taken again.
+    uint64_t now = 0, playout = 0;
+    bool clean = false;
+    for (int tries = 0; tries < 3 && !clean; tries++) {
+        const int64_t t0 = esp_timer_get_time();
+        if (!mclk_now_samples(&now)) return;
+        playout = jb_playout_idx();
+        clean = esp_timer_get_time() - t0 < MCLK_READ_MAX_US;
+        if (!clean) g_mclk.read_retries++;
+    }
+    if (!clean) return;
 
-    if (g_mclk.error_frames > AP_MCLK_RESET_FRAMES || g_mclk.error_frames < -AP_MCLK_RESET_FRAMES) {
-        // Beyond anything the rate loop can walk back in reasonable time --
-        // a stream starting on a different timeline, or a talker restart.
-        // Stepping is audible, so it is counted and reported, never silent.
-        ESP_LOGW(TAG, "phase error %d frames exceeds band -- stepping playout",
-                 (int)g_mclk.error_frames);
-        jb_step_playout(g_mclk.error_frames);
-        g_mclk.integral_ns = 0;
-        g_mclk.locked = false;
-        s_lock_streak = 0;
+    const uint64_t target = now - g_mclk.latency_frames - AP_DAC_DELAY_FRAMES;
+    const int64_t  err    = (int64_t)target - (int64_t)playout;   // signed, always
+    g_mclk.error_frames = (int32_t)err;
+
+    // STEP BAND (DAC8): at most 10 ms, at least 32 frames, and only once it
+    // persists 0.5 s -- a single reading beyond the band is a glitch.
+    const int64_t band = 32;
+    static int s_out_of_band;
+    const bool hard = err > AP_MCLK_RESET_FRAMES || err < -AP_MCLK_RESET_FRAMES;
+    if (err > band || err < -band) {
+        if (++s_out_of_band == 1)
+            ESP_LOGW(TAG, "phase error %lld frames beyond band %lld", (long long)err, (long long)band);
+    } else {
+        s_out_of_band = 0;
+    }
+    if (hard || s_out_of_band >= AP_MCLK_UPDATE_HZ / 2) {
+        s_out_of_band = 0;
+        ESP_LOGW(TAG, "phase error %lld frames -- stepping playout", (long long)err);
+        jb_step_playout(err);
+        g_mclk.integral = 0;
         g_mclk.reset_steps++;
-        telem_push(TELEM_T_MCLK, TELEM_F_STEP, g_mclk.error_frames,
-                   (int32_t)g_mclk.reset_steps, 0, 0);
         return;
     }
+    if (!g_mclk.armed) return;
 
-    int64_t mag = err < 0 ? -err : err;
-    if (mag < LOCK_BAND_NS) {
-        if (s_lock_streak < LOCK_STREAK) s_lock_streak++;
-        if (s_lock_streak >= LOCK_STREAK) g_mclk.locked = true;
-    } else if (mag > 4 * LOCK_BAND_NS) {
-        s_lock_streak = 0;
-        g_mclk.locked = false;
+    // PI with anti-windup, clamp and slew limit: the DAC8's loop unchanged.
+    int64_t ppb = (int64_t)err * AP_MCLK_KP_NUM + (g_mclk.integral * AP_MCLK_KI_NUM) / 1000;
+    if (ppb < AP_MCLK_PPB_CLAMP && ppb > -AP_MCLK_PPB_CLAMP) {
+        g_mclk.integral += err;
+        if (g_mclk.integral >  1000000) g_mclk.integral =  1000000;
+        if (g_mclk.integral < -1000000) g_mclk.integral = -1000000;
+        ppb = (int64_t)err * AP_MCLK_KP_NUM + (g_mclk.integral * AP_MCLK_KI_NUM) / 1000;
     }
-
-    if (!g_mclk.armed) {
-        telem_push(TELEM_T_MCLK, 0, g_mclk.error_ns, 0, g_mclk.ppb_ff, 0);
-        return;
-    }
-
-    g_mclk.integral_ns += err;
-    const int64_t imax = (int64_t)AP_MCLK_PPB_CLAMP * 1000 * AP_MCLK_KI_DEN / AP_MCLK_KI_NUM;
-    if (g_mclk.integral_ns >  imax) g_mclk.integral_ns =  imax;
-    if (g_mclk.integral_ns < -imax) g_mclk.integral_ns = -imax;
-
-    // ppb = Kp * err_us + Ki * sum(err_us)
-    int64_t ppb = err * AP_MCLK_KP_NUM / (1000LL * AP_MCLK_KP_DEN)
-                + g_mclk.integral_ns * AP_MCLK_KI_NUM / (1000LL * AP_MCLK_KI_DEN);
     if (ppb >  AP_MCLK_PPB_CLAMP) ppb =  AP_MCLK_PPB_CLAMP;
     if (ppb < -AP_MCLK_PPB_CLAMP) ppb = -AP_MCLK_PPB_CLAMP;
-    g_mclk.ppb_target = (int32_t)ppb;
-
-    // SLEW LIMIT -- the constraint whose absence cost two bench sessions on
-    // the FPGA (MCR_REPLACEMENT.md): stepping the clock at loop rate produced
-    // underrun storms. It applies to the phase term only.
     int32_t step_max = AP_MCLK_SLEW_PPB_PER_S / AP_MCLK_UPDATE_HZ;
     if (step_max < 1) step_max = 1;
-    int32_t d = g_mclk.ppb_target - g_mclk.ppb_applied;
+    int32_t d = (int32_t)ppb - g_mclk.ppb_applied;
     if (d >  step_max) d =  step_max;
     if (d < -step_max) d = -step_max;
     g_mclk.ppb_applied += d;
+    g_mclk.phase_ppb_target = (int32_t)ppb;
     apply();
+}
 
-    jb_stats_t jst;
-    jb_get_stats(&jst);
-    telem_push(TELEM_T_MCLK, g_mclk.locked ? TELEM_F_LOCKED : 0, g_mclk.error_ns,
-               g_mclk.ppb_applied, jst.level_frames, (int32_t)jst.frames_underrun);
+// The timeline publisher: moves the anchor to "now" with the servo's rate and
+// keeps the fast clock fresh (avtp_rx extends 32-bit timestamps with it; it
+// goes invalid after 100 ms without a publish). Every 1 ms on core 1. AVB16
+// does this in its 250 us audio task; the DAC8 has no audio task.
+static void tl_task(void *arg)
+{
+    (void)arg;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, 1);
+        mclk_fast_publish();
+    }
+}
+
+esp_err_t mclk_start(void)
+{
+    return xTaskCreatePinnedToCore(tl_task, "timeline", 3072, NULL, AP_PRIO_TL, NULL,
+                                   AP_CORE_CONTROL) == pdPASS ? ESP_OK : ESP_FAIL;
+}
+
+// ---------------------------------------------------------------------------
+// FAST CLOCK for any context (avtp_rx in the EMAC task extends timestamps with it).
+//
+// mclk_now_samples() reads the EMAC through the driver and is not for ISRs.
+// Instead the audio task publishes, every 250 us, how far the sample timeline
+// is ahead of esp_timer; an ISR then needs only esp_timer_get_time(). The two
+// differ by the gPTP servo's correction and the timeline's rate (tens of
+// ppm), which the 16-sample average of the offset tracks.
+// ---------------------------------------------------------------------------
+static portMUX_TYPE s_fast_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_fast_off_q8;       // (timeline samples - timer samples) << 8
+static int64_t s_fast_pub_us;       // when it was last published
+static int64_t s_fast_ref_ns;       // the gPTP time read then
+static bool    s_fast_have;
+static int     s_fast_persist;
+uint32_t g_mclk_fast_skips, g_mclk_fast_jumps; int32_t g_mclk_fast_last_jump;
+
+static inline int64_t timer_samples_q8(int64_t t_us)
+{
+    const int64_t hz = rate_hz();
+    return (t_us / 1000000) * hz * 256 + (t_us % 1000000) * hz * 256 / 1000000;
+}
+
+void mclk_fast_publish(void)
+{
+    // THE PAIR IS READ WITH INTERRUPTS MASKED (USB16: read open and thrown
+    // away when the USB interrupt landed in it, the clock went invalid in the
+    // beat rhythm of the two clocks and the hooks dropped packets for ms).
+    eth_ts_time_t t;
+    if (!g_mclk.anchored || !g_gptp.have_master || !s_tl_valid) return;
+    static portMUX_TYPE pair_mux = portMUX_INITIALIZER_UNLOCKED;
+    portENTER_CRITICAL(&pair_mux);
+    const int64_t t0 = esp_timer_get_time();
+    const esp_err_t rd = eth_ts_get_time(&t);
+    const int64_t t1 = esp_timer_get_time();
+    portEXIT_CRITICAL(&pair_mux);
+    if (rd != ESP_OK) return;
+    if (t1 - t0 > 20) { g_mclk_fast_skips++; return; }
+    const int64_t ns = (int64_t)t.seconds * 1000000000LL + t.nanoseconds;
+
+    // The timeline's anchor moves here, with the servo's rate.
+    tl_advance(ns, s_cmd_ppb);
+    uint64_t idx; uint32_t frac;
+    if (!mclk_idx_of_ns(ns, &idx, &frac)) return;
+    const int64_t s_q8 = (int64_t)(idx << 8) + (frac >> 24);
+    const int64_t off = s_q8 - timer_samples_q8((t0 + t1) / 2);
+    portENTER_CRITICAL(&s_fast_mux);
+    int64_t d = off - s_fast_off_q8;
+    if (!s_fast_have) {
+        s_fast_off_q8 = off;
+    } else if (d > 256 * 8 || d < -256 * 8) {
+        // A jump. ONE such reading is not a moved timeline (a read across
+        // the second boundary is a second off): believe it after 8 readings.
+        if (++s_fast_persist >= 8) {
+            s_fast_off_q8 = off; s_fast_persist = 0;
+            g_mclk_fast_jumps++; g_mclk_fast_last_jump = (int32_t)(d >> 8);
+        } else {
+            g_mclk_fast_skips++;
+        }
+    } else {
+        s_fast_off_q8 += d / 16;
+        s_fast_persist = 0;
+    }
+    s_fast_pub_us = t1;
+    s_fast_ref_ns = ns;
+    s_fast_have = true;
+    portEXIT_CRITICAL(&s_fast_mux);
+}
+
+bool IRAM_ATTR mclk_fast_now_q8(int64_t *out)
+{
+    const int64_t t = esp_timer_get_time();
+    portENTER_CRITICAL_SAFE(&s_fast_mux);
+    const int64_t off = s_fast_off_q8, pub = s_fast_pub_us;
+    const bool have = s_fast_have;
+    portEXIT_CRITICAL_SAFE(&s_fast_mux);
+    if (!have || t - pub > 100000) return false;
+    *out = off + timer_samples_q8(t);
+    return true;
+}
+
+// gPTP time to within ~250 us, without touching the EMAC: for extending the
+// 32-bit AVTP timestamps (avtp_rx.c). False if nothing was published lately.
+bool IRAM_ATTR mclk_ref_ns(int64_t *out)
+{
+    const int64_t t = esp_timer_get_time();
+    portENTER_CRITICAL_SAFE(&s_fast_mux);
+    const int64_t ref = s_fast_ref_ns, pub = s_fast_pub_us;
+    const bool have = s_fast_have;
+    portEXIT_CRITICAL_SAFE(&s_fast_mux);
+    if (!have || t - pub > 100000) return false;
+    *out = ref + (t - pub) * 1000;
+    return true;
 }

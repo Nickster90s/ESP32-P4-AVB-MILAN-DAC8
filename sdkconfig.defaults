@@ -1,5 +1,15 @@
 CONFIG_IDF_TARGET="esp32p4"
 
+# --- Chip revision ---------------------------------------------------------
+# Needs ESP-IDF v5.5.6 (components/esp_eth is its copy). ESP32-P4 v3.x chips
+# differ enough that one image cannot run on both: this file builds for v1.x
+# (the first DAC8 boards); sdkconfig.defaults.p4v3 switches to v3.x.
+#   v1.x: idf.py build                       (sdkconfig, build/)
+#   v3.x: idf.py -B build-p4v3 -D SDKCONFIG=sdkconfig.p4v3 \
+#           -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.p4v3" build
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_1=y
+
 # --- Partition table -------------------------------------------------------
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
@@ -22,13 +32,20 @@ CONFIG_ETH_PHY_INTERFACE_RMII=y
 # On the P4 the RMII clock is NOT a Kconfig option (CONFIG_ETH_RMII_CLK_* is
 # ESP32-only in IDF 5.5); it is set in eth_ts.c from AP_PIN_ETH_REF_CLK.
 CONFIG_ETH_DMA_BUFFER_SIZE=1600
-# AAF at class A is 8000 frames/s, plus gPTP and control traffic. The receive
-# task drains in bursts; 32 descriptors ride out ~4 ms of it being preempted.
+# 64, not 20: 20 x 1600 B covers ~6.7 ms at 3000 audio packets/s, and any
+# longer stall of emac_rx (a flash write) exhausted them. A PTP Sync arriving
+# then hangs the MTL RX FIFO read controller in "reading frame status /
+# timestamp" with the FIFO full (EMACDEBUG 0x340) -- receive dead, and no EMAC
+# or PHY restart clears it (eth_ts.c reboots on that signature). 64 = ~21 ms.
+# v1.1.0: THE 64 ABOVE WAS NEVER IN EFFECT. IDF's Kconfig range is 3..30 and
+# an out-of-range value is silently replaced by the default (20); found on
+# USB16. components/esp_eth now allows up to 128. 32 (~2.6 ms of a 96 kHz
+# Prodigy flow, 51 KB) rather than 64: no PSRAM here, internal RAM is the limit.
 CONFIG_ETH_DMA_RX_BUFFER_NUM=32
 CONFIG_ETH_DMA_TX_BUFFER_NUM=10
-# TRANSMIT MUTEX -- REQUIRED. The gPTP task (core 0) sends Pdelay frames through
-# esp_eth_transmit_ctrl_vargs() to get a hardware TX timestamp, while lwIP and
-# the AVB control task transmit from core 1. Without this mutex the two write
+# TRANSMIT MUTEX -- REQUIRED. The PTP task (core 0) sends Delay_Req through
+# esp_eth_transmit_ctrl_vargs() to get a hardware TX timestamp, while lwIP
+# transmits from its own thread on core 1. Without this mutex the two write
 # the EMAC's TX descriptor ring concurrently. On the bench that leaked
 # descriptors over ~70 minutes -- stats replies slowing, unicast ARP going
 # unanswered, audio flows dropping in clusters -- until transmit died
@@ -39,6 +56,7 @@ CONFIG_ETH_TRANSMIT_MUTEX=y
 # and enabled at runtime in eth_ts.c.
 
 # --- lwIP ------------------------------------------------------------------
+# IGMP is not optional: without it the switch stops forwarding our groups.
 CONFIG_LWIP_IGMP=y
 CONFIG_LWIP_IPV6=n
 CONFIG_LWIP_UDP_RECVMBOX_SIZE=64
@@ -48,6 +66,14 @@ CONFIG_LWIP_TCPIP_TASK_PRIO=18
 CONFIG_LWIP_SO_RCVBUF=y
 CONFIG_LWIP_AUTOIP=y
 CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
+# 24, not 10: up to 4 flow sockets, telemetry, ARC, info, PTP join and the
+# flows client already came close to 10, and the web server (main/web.c)
+# takes up to 7 more. At 10 a flow could not bind its socket during an upload.
+CONFIG_LWIP_MAX_SOCKETS=24
+
+# --- mDNS ------------------------------------------------------------------
+CONFIG_MDNS_MAX_SERVICES=64
+CONFIG_MDNS_TASK_AFFINITY_CPU1=y
 
 # --- esp_timer ---------------------------------------------------------------
 # mclk_hw.c's sigma-delta dither runs as an ESP_TIMER_ISR callback at 1 kHz.
@@ -56,3 +82,14 @@ CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD=y
 # --- Logging ---------------------------------------------------------------
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+
+# -O2, not IDF's default -Og. At -Og the audio loop's per-block work took
+# ~93 us of a 167 us period at 96 kHz / 16-frame blocks (a 128-sample peak
+# meter alone cost 48 us), and packet receive saturated core 1.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# --- Web update (main/web.c) ------------------------------------------------
+# A new image boots once on trial and marks itself valid after 60 s; if it
+# resets before that, the bootloader boots the previous one again.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024

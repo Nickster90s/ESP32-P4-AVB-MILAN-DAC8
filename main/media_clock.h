@@ -1,30 +1,12 @@
-// Media clock: the loop that makes the DAC present each sample at the time
-// the network says it should, and keeps doing it.
+// Media clock: the loop that makes the DAC convert the sample the network says
+// it should be converting, and keeps doing it.
 //
-// One controller, one buffer. MCR_REPLACEMENT.md (FPGA) records what happens
-// when that is violated: two controllers on one buffer produced underrun
-// storms twice. Here there is exactly one actuator (the APLL trim) and one
-// observable (playout phase against the timeline). Do not add a second.
-//
-// THE TIMELINE -- what "the sample that should be at the DAC now" means:
-//
-//   AAF stream bound and arriving   the talker's presentation times
-//                                   (avtp_rx.h): sample n is presented at
-//                                   PT_a + (n - idx_a) / fs.
-//   otherwise                       gPTP itself: sample n at n / fs. The DAC
-//                                   idles on silence, locked, so a stream that
-//                                   starts later plays without a re-anchor --
-//                                   its first index is PT x fs, the same space.
-//
-// THE ACTUATOR = feed-forward + phase term:
-//   feed-forward   gPTP servo integral (this board's crystal against the
-//                  grandmaster, since the APLL and the PTP clock share one
-//                  crystal) PLUS, with a stream, the talker's own media clock
-//                  rate against gPTP, measured from its PTs (avtp_rx). Neither
-//                  looks at the buffer, so neither is a second controller.
-//   phase term     a slewed PI on the playout error, ALWAYS ARMED here. The
-//                  AoIP receiver could leave it off because its talker was
-//                  gPTP-equivalent by definition; an AVB talker need not be.
+// One controller, one buffer. That constraint is the whole design.
+// MCR_REPLACEMENT.md records what happens when it is violated: on the FPGA the
+// USB wrapper's async feedback turned out to be a PI servo on ring level, so
+// disciplining the NCO underneath it put TWO controllers on one buffer and
+// produced underrun storms twice. Here there is exactly one actuator (the
+// media clock) and one observable (playout phase). Do not add a second.
 
 #ifndef MEDIA_CLOCK_H
 #define MEDIA_CLOCK_H
@@ -34,40 +16,87 @@
 #include "esp_err.h"
 
 typedef struct {
-    bool     armed;            // phase term acting on the clock
-    bool     anchored;         // playout pointer placed on the timeline
-    bool     on_stream;        // timeline = AAF presentation times (else gPTP)
-    int32_t  error_ns;         // last phase error: + = we are late
-    int32_t  error_frames;
-    int32_t  ppb_target;       // what the PI loop wants
+    bool     armed;            // servo is acting on the clock
+    bool     anchored;         // playout pointer has been placed on the timeline
+    int32_t  error_frames;     // last phase error (target - playout)
+    int32_t  ppb_target;       // the timeline's rate the source servo wants
+    int32_t  phase_ppb_target; // what the DAC's PI loop wants
     int32_t  ppb_applied;      // phase term after the slew limiter
-    int32_t  ppb_ff;           // feed-forward: crystal + talker rate
-    int32_t  ppb_talker;       // the talker part of it
-    int64_t  integral_ns;
+    int32_t  ppb_ff;           // feed-forward: crystal error from the PTP servo
+    int64_t  integral;
     uint32_t anchors;          // re-anchor count
     uint32_t reset_steps;      // error exceeded the band; pointer was stepped
+    uint32_t read_retries;     // now/playout reading preempted and taken again
     uint32_t dma_depth_frames;
-    bool     locked;           // |error| inside the lock band for a while
+    uint32_t latency_frames;
 } mclk_state_t;
 
 extern mclk_state_t g_mclk;
 
 esp_err_t mclk_init(uint32_t dma_depth_frames);
 
-// Place the playout pointer on the timeline. Called when gPTP first locks,
-// after any gPTP step, and when the timeline source changes.
+// Absolute AoIP sample index corresponding to "now" on the PTP timeline.
+// Returns false if PTP has never produced a usable time.
+bool mclk_now_samples(uint64_t *out);
+
+// Place the playout pointer on the timeline. Called once when PTP first locks,
+// and again after any PTP phase step.
+//
+// A STEP AFTER THE ANCHOR IS NOT A SMALL PROBLEM. ptpv1.h: "the media clock is
+// a free-running counter anchored ONCE to PTP, so a step after that anchor
+// leaves it on the old timeline permanently -- audio that is out of sync from
+// the moment the stream starts, with every counter healthy." That is why
+// ptpv1 exports step_count and why this is called when it moves.
 void mclk_anchor(void);
 
 void mclk_arm(bool on);
 bool mclk_is_armed(void);
 
-// Extra output delay on top of presentation time, for aligning against other
-// listeners by ear or scope. 0 = present exactly at PT.
-void     mclk_set_offset_us(int32_t us);
-int32_t  mclk_get_offset_us(void);
+// Latency, three numbers -- as a real device keeps them apart:
+//   CONFIGURED  the device setting, chosen in the controller (0x1101), kept in
+//               NVS. What the controller shows as "Device Latency"; anything
+//               else it calls "custom".
+//   FLOOR       what the transmitters we receive from ask for (their
+//               advertised latency). A DVS asks for 4 ms or more.
+//   EFFECTIVE   max(configured, floor, this build's minimum) -- what playout
+//               actually runs at, and what a receive flow reports.
+void     mclk_set_latency_us(uint32_t us);       // configured; persisted
+uint32_t mclk_get_config_latency_us(void);
+void     mclk_set_latency_floor_us(uint32_t us); // from the subscriber
+uint32_t mclk_get_latency_us(void);              // effective
 
-// Called from the audio task, once per I2S block. Runs the loop at
-// AP_MCLK_UPDATE_HZ and does nothing on the other calls.
+// BENCH ONLY: force the effective latency, ignoring configured and floor
+// (still clamped to the minimum). 0 turns it off. Telemetry port 7779, "F<us>".
+// For finding the real floor below what a transmitter such as a DVS demands.
+void mclk_force_latency_us(uint32_t us);
+
+// Called by audio_out's service task at AP_MCLK_UPDATE_HZ.
 void mclk_tick(void);
+// Starts the timeline publisher (1 ms, core 1). After gptp_start().
+esp_err_t mclk_start(void);
+
+// Fast clock for ISRs: the audio task publishes, an ISR reads (media_clock.c).
+void mclk_fast_publish(void);
+bool mclk_fast_now_q8(int64_t *samples_q8);      // false: no timeline right now
+bool mclk_ref_ns(int64_t *ns);                   // gPTP ns, coarse (+-250 us), any context
+
+// THE TIMELINE (media_clock.c): sample index <-> gPTP ns, any context.
+bool mclk_idx_of_ns(int64_t ns, uint64_t *idx, uint32_t *frac_q32);
+bool mclk_ns_of_idx(uint64_t idx, int64_t *ns);
+int32_t mclk_timeline_ppb(void);                 // its rate against gPTP
+
+// Clock source: the timeline follows gPTP (internal) or an input stream.
+#define MCLK_SRC_INTERNAL   0
+#define MCLK_SRC_CRF        1
+#define MCLK_SRC_AAF0       2
+void mclk_set_source(int src);
+int  mclk_get_source(void);
+// From avtp_rx: the reference's phase (our index of its sample minus its
+// index, frames << 8) and its measured rate against gPTP. Ignored unless
+// `src` is the selected source.
+void mclk_ref_phase(int src, int32_t err_q8);
+void mclk_ref_rate(int src, int32_t ppb);
+bool mclk_ref_locked(void);
+int32_t mclk_ref_error_q8(void);
 
 #endif // MEDIA_CLOCK_H
