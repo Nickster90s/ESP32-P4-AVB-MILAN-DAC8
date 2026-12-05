@@ -48,9 +48,13 @@ static const char *TAG = "web";
 // the server keeps them apart as two products.
 #if CONFIG_ESP_REV_MIN_FULL >= 300
 #define FW_PRODUCT  "avbdac8v3"
+#define FW_PRODUCTS "{\"aoip\":\"dac8v3\",\"avb\":\"avbdac8v3\"}"
 #else
 #define FW_PRODUCT  "avbdac8"
+#define FW_PRODUCTS "{\"aoip\":\"dac8\",\"avb\":\"avbdac8\"}"
 #endif
+// The page offers the latest of either firmware family; the board runs both.
+#define FW_FAMILY   "avb"
 
 // .fw = app image + this trailer (tools/fwsign.py)
 #define FW_TRAILER  128
@@ -125,7 +129,7 @@ static esp_err_t status_get(httpd_req_t *req)
     const char *state = in.connected ? "connected" : in.bound ? (in.talker_present ? "probing" : "talker not seen") : "not bound";
     int o = snprintf(buf, 3072,
         "{\"name\":\"%s\",\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"ip\":\"" IPSTR "\","
-        "\"product\":\"" FW_PRODUCT "\",\"version\":\"%s\",\"build\":\"%s %.5s · %s\",\"idf\":\"%s\","
+        "\"product\":\"" FW_PRODUCT "\",\"family\":\"" FW_FAMILY "\",\"products\":" FW_PRODUCTS ",\"version\":\"%s\",\"build\":\"%s %.5s · %s\",\"idf\":\"%s\","
         "\"slot\":\"%s\",\"previous\":\"%s\",\"update_url\":\"%s\",\"updating\":%d,"
         "\"uptime_s\":%llu,\"rate\":%u,\"latency_us\":%u,\"latency_set_us\":%u,"
         "\"gain_db\":%d,\"gain_min\":%d,\"gain_max\":%d,\"mute\":%d,"

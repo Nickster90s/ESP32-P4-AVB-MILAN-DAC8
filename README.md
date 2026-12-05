@@ -96,8 +96,10 @@ commit.
 source, DAC phase), output volume (−60..+4 dB, kept) and mute, firmware
 update. `/api/status` is the JSON the page reads and what the bench reads.
 
-**Switching between AoIP and AVB:** upload the other firmware's `.fw` on the
-page. Both accept `aoip-rx-8ch` and `avb-rx-8ch` images signed with the
+**Switching between AoIP and AVB:** choose **AoIP** or **AVB / Milan** under
+Firmware and press **Switch to ...** (the latest of that firmware on the
+update server, products `dac8`/`dac8v3` and `avbdac8`/`avbdac8v3`; since
+0.1.7 / AoIP 1.1.3), or upload the other firmware's `.fw` on the page. Both accept `aoip-rx-8ch` and `avb-rx-8ch` images signed with the
 DAC8 key. "Go back" boots the other app slot, whatever is in it.
 
 **Trial:** a new image confirms itself only after 60 s AND a request to
