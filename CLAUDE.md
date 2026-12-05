@@ -23,6 +23,12 @@ Never commit `.secrets/` (DAC8 signing key, update URL) or `dist/`.
 - Update: `curl -X POST --data-binary @dist/avbdac8v3/N-Series-AVB-DAC8-<v>.fw http://169.254.127.2/api/update`.
   A new image confirms itself only after 60 s + one `/api/status` request:
   poll the status after uploading, or it rolls back at the next reset.
+- Page: `http://n-series-dac8-e8027e.local/` (0.1.8+; was `n-series-avb-dac8-...`).
+  mDNS host name fixed per board, the same under AoIP and AVB (2026-12-05):
+  `n-series-usb16-xxxxxx.local` / `n-series-dac8-xxxxxx.local` (the MAC's last
+  three bytes); it does not follow a rename. In the AoIP firmwares the device
+  name is the services' instance name (what Dante Controller shows) -- a
+  Prodigy's host is `DANTE-IO-xxxxxx.local` too -- and `_http` is advertised.
 - Arrival histogram: `/api/transit[?reset=1]` (25 us bins, input 0).
 - Read state: `/api/status` (JSON, `avb` object: packets, part_late_frames,
   resyncs, transit, talker_ppb, clock_source, timeline_ppb, dac_err_frames,
@@ -141,4 +147,4 @@ ERR 0, clean too); not yet re-judged on 0.1.6.
    listener on a scope. Try talker offsets below 0.5 ms (0.375).
 3. Soaks of hours; 48 kHz; other talkers (Auvitran AAF, MOTU AM824); clock
    source Internal with a gPTP-derived talker; the v1 image on a v1 board.
-4. Update server: `dist/avbdac8*` not uploaded.
+4. Update server: deployed with `../tools/deploy.sh` (0.1.8 on 2026-12-05).
