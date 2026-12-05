@@ -92,7 +92,7 @@ commit.
 ## Web page
 
 `http://169.254.127.2/` on the bench (link-local, as before under AoIP), also
-`http://n-series-avb-dac8-XXXXXX.local/`. Status (gPTP, input, talker, clock
+`http://n-series-dac8-XXXXXX.local/`. Status (gPTP, input, talker, clock
 source, DAC phase), output volume (−60..+4 dB, kept) and mute, firmware
 update. `/api/status` is the JSON the page reads and what the bench reads.
 
